@@ -655,7 +655,7 @@ const CheckerApp = ({
                       <p className={`text-2xl font-bold ${
                         isDarkMode ? 'text-green-400' : 'text-green-600'
                       }`}>
-                        +₹{earning.amount.toFixed(2)}
+                        +₹{earning.amount.toFixed(3)}
                       </p>
                     </div>
                   </div>

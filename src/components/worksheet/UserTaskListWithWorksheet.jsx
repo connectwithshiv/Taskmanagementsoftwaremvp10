@@ -409,12 +409,16 @@
 
 // export default WorksheetSubmission;
 import React, { useState, useEffect } from 'react';
-import { FileText, X, Send, AlertCircle, CheckCircle, Loader } from 'lucide-react';
+import { FileText, X, Send, AlertCircle, CheckCircle, Loader, MessageCircleQuestion } from 'lucide-react';
 import TaskSubmissionFlow from './TaskSubmissionFlow';
 import CorrectionViewModal from './CorrectionViewModal';
 import TaskStatusBadge from '../task/TaskStatusBadge';
 import getWorkflowStatusForRole from '../../utils/workflowStatusHelper';
 import { validateNextStageDoerVisibility } from '../../utils/workflowStageValidator';
+import UserDependencyService from '../../services/userDependencyService';
+import AskDoubtModal from '../doubt/AskDoubtModal';
+import DoubtService from '../../services/doubtService';
+import { TASK_STATUS } from '../../services/taskService';
 
 /**
  * ==========================================
@@ -807,6 +811,7 @@ export const TaskCardWithWorksheet = ({
   onStatusChange, 
   onViewWorksheet,
   onShowCorrection,
+  onOpenDoubt,
   isDarkMode = false,
   isCurrentlyAssigned = true,
   currentUser = null
@@ -1075,7 +1080,8 @@ export const TaskCardWithWorksheet = ({
            task.status !== 'under-review' && 
            task.status !== 'initially-approved' && 
            task.status !== 'finally-approved' && 
-           task.status !== 'team-leader-review' &&
+           task.status !== 'team-leader-review' && 
+           task.status !== TASK_STATUS.ON_HOLD_DOUBT && 
            !(task.status === 'revision-required' && task.correctionType === 'checker') && (
             <button
               onClick={handleSubmitClick}
@@ -1144,6 +1150,47 @@ export const TaskCardWithWorksheet = ({
             </div>
           )}
 
+          {isCurrentlyAssigned && task.status === TASK_STATUS.ON_HOLD_DOUBT && (
+            <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
+              isDarkMode ? 'bg-purple-900/30 text-purple-300 border border-purple-600/60' : 'bg-purple-50 text-purple-700 border border-purple-200'
+            }`}>
+              <MessageCircleQuestion className="w-4 h-4" />
+              Doubt Raised – Awaiting Team Leader
+            </div>
+          )}
+
+          {isCurrentlyAssigned && task.status === TASK_STATUS.DOUBT_ANSWERED && (
+            <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
+              isDarkMode ? 'bg-teal-900/40 text-teal-200 border border-teal-600/70' : 'bg-teal-50 text-teal-700 border border-teal-200'
+            }`}>
+              <MessageCircleQuestion className="w-4 h-4" />
+              Doubt Answered – Continue work or resubmit
+            </div>
+          )}
+
+          {/* Ask Doubt Button */}
+          {isCurrentlyAssigned && (
+            <button
+              onClick={() => onOpenDoubt?.(task)}
+              className={`px-5 py-2.5 rounded-lg text-sm font-semibold transition-all duration-200 flex items-center justify-center gap-2 ${
+                task.status === TASK_STATUS.ON_HOLD_DOUBT
+                  ? isDarkMode
+                    ? 'bg-purple-900/40 text-purple-300 cursor-not-allowed border border-purple-700/50'
+                    : 'bg-purple-100 text-purple-600 cursor-not-allowed border border-purple-200'
+                  : 'bg-purple-600 hover:bg-purple-700 text-white shadow-md hover:shadow-lg transform hover:-translate-y-0.5'
+              } disabled:opacity-60`}
+              title={
+                task.status === TASK_STATUS.ON_HOLD_DOUBT
+                  ? 'Doubt already raised. Await response from team leader.'
+                  : 'Raise a question about this task'
+              }
+              disabled={task.status === TASK_STATUS.ON_HOLD_DOUBT}
+            >
+              <MessageCircleQuestion className="w-4 h-4" />
+              {task.status === TASK_STATUS.ON_HOLD_DOUBT ? 'Doubt Raised' : 'Ask Doubts / View FAQs'}
+            </button>
+          )}
+
         </div>
       </div>
     </div>
@@ -1170,6 +1217,8 @@ export const UserTaskListWithWorksheet = ({
   const [showWorksheetForm, setShowWorksheetForm] = useState(false);
   const [showCorrectionModal, setShowCorrectionModal] = useState(false);
   const [taskForCorrection, setTaskForCorrection] = useState(null);
+  const [showDoubtModal, setShowDoubtModal] = useState(false);
+  const [taskForDoubt, setTaskForDoubt] = useState(null);
   const [filterStatus, setFilterStatus] = useState('all');
   const [searchTerm, setSearchTerm] = useState('');
 
@@ -1190,55 +1239,82 @@ export const UserTaskListWithWorksheet = ({
       
       const myTasks = allTasks.filter(task => {
         // Check if currently assigned to this user
-        const isCurrentlyAssigned = userIds.includes(task.assignedTo);
+        let isCurrentlyAssigned = userIds.includes(task.assignedTo);
         
         // CRITICAL FIX FOR CASE 2: Use robust validator to detect next stage doer
         // After team leader approves, task moves to next stage with 'pending' status
         let isNextStageDoerAfterTLApproval = false;
-        if (task.workflowId && task.userDependencyId && task.currentStage) {
-          const validation = validateNextStageDoerVisibility(task, currentUser.id || currentUser.user_id);
-          if (validation.shouldSee) {
-            isNextStageDoerAfterTLApproval = true;
-            console.log('✅ Next Stage Doer Detected (CASE 2 FIX):', validation.debug);
-          }
-        }
-        
-        // For workflow tasks, check if user worked on a COMPLETED stage (not current stage)
-        let workedOnCompletedStage = false;
-        let workedOnCurrentStage = false;
         let isNextStageDoer = false;
-        if (task.workflowId && task.userDependencyId && task.stageHistory && task.currentStage) {
-          // Check if user worked on a completed stage (stage < currentStage)
-          workedOnCompletedStage = task.stageHistory.some(stage => {
-            const stageDoerId = stage.userId || stage.assignedTo;
-            const isDoerMatch = userIds.includes(stageDoerId);
-            // Only count if this stage is completed (less than current stage)
-            const isCompletedStage = stage.stageOrder < task.currentStage;
-            return isDoerMatch && isCompletedStage;
-          });
-          
-          // Check if user worked on the current stage (for showing "Under TL Review")
-          if (task.currentStage && task.stageHistory) {
-            const currentStageHistory = task.stageHistory.find(s => s.stageOrder === task.currentStage);
-            workedOnCurrentStage = currentStageHistory && (
-              userIds.includes(currentStageHistory.userId) || 
-              userIds.includes(currentStageHistory.assignedTo)
+        let isCompletedStageDoer = false;
+        let userStageOrder = null;
+
+        if (task.workflowId && task.userDependencyId && UserDependencyService) {
+          try {
+            const dependency = UserDependencyService.getUserDependencyById(task.userDependencyId);
+            const hasReopenedStage = Boolean(
+              task.isReopened ||
+              task.reopenedAt ||
+              (Array.isArray(task.stageHistory) && task.stageHistory.some(h => h.status === 'reopened'))
             );
-          }
-          
-          // Check if user is the doer for NEXT stage (important for showing "Under TL Review")
-          if (window.UserDependencyService) {
-            try {
-              const nextStageAssignment = window.UserDependencyService.getNextStage(
-                task.userDependencyId,
-                task.currentStage
-              );
-              if (nextStageAssignment && userIds.includes(nextStageAssignment.userId)) {
-                isNextStageDoer = true;
+            if (dependency && dependency.stageAssignments) {
+              // Find which stage this user is assigned to
+              for (const stageAssignment of dependency.stageAssignments) {
+                if (userIds.includes(stageAssignment.userId)) {
+                  userStageOrder = Number(stageAssignment.stageOrder);
+                  const taskCurrentStage = Number(task.currentStage);
+                  
+                  // Check if this stage was already completed (has 'stage-completed' status in history)
+                  const stageHistory = task.stageHistory?.find(h => Number(h.stageOrder) === userStageOrder);
+                  const isStageCompleted = stageHistory?.status === 'stage-completed';
+                  
+                  // User is "currently assigned" if their stage matches currentStage
+                  // OR if task is revision-required and corrections are for doer (reopened task scenario)
+                  const isRevisionRequiredForDoer = task.status === 'revision-required' && 
+                    (task.correctionType === 'doer' || task.correctionType === 'both');
+                  const isReopenedAndRevisionRequired = (hasReopenedStage || task.isReopened) && isRevisionRequiredForDoer;
+                  
+                  if (userStageOrder === taskCurrentStage || isReopenedAndRevisionRequired) {
+                    isCurrentlyAssigned = true;
+                    console.log('✅ Current stage doer (currently assigned):', {
+                      taskTitle: task.title,
+                      userId: userIds[0],
+                      doerStageOrder: userStageOrder,
+                      taskCurrentStage: taskCurrentStage,
+                      isReopenedAndRevisionRequired: isReopenedAndRevisionRequired,
+                      taskStatus: task.status,
+                      correctionType: task.correctionType
+                    });
+                  } else if (userStageOrder > taskCurrentStage) {
+                    // This is a "next stage" doer (future stage) - keep visible but mark as next stage
+                    console.log('ℹ️ Next stage doer flagged:', {
+                      taskTitle: task.title,
+                      userId: userIds[0],
+                      doerStageOrder: userStageOrder,
+                      taskCurrentStage: taskCurrentStage,
+                      hasReopenedStage,
+                      stageHistoryStatus: stageHistory?.status
+                    });
+                    isNextStageDoer = true;
+                    if (hasReopenedStage) {
+                      isNextStageDoerAfterTLApproval = true;
+                    }
+                  } else if (isStageCompleted) {
+                    // Stage completed before current stage
+                    isCompletedStageDoer = true;
+                    console.log('✅ Completed stage doer (previous stage):', {
+                      taskTitle: task.title,
+                      userId: userIds[0],
+                      doerStageOrder: userStageOrder,
+                      taskCurrentStage: taskCurrentStage,
+                      stageStatus: stageHistory?.status
+                    });
+                  }
+                  break;
+                }
               }
-            } catch (e) {
-              // Error getting next stage
             }
+          } catch (e) {
+            // Error getting next stage
           }
         }
         
@@ -1248,10 +1324,7 @@ export const UserTaskListWithWorksheet = ({
         // 3. OR task is under team leader review and user worked on that stage or is next stage doer
         // 4. OR user worked on completed stage (will show "Stage Completed" status)
         // 5. OR user is next stage doer (so they can see "Under TL Review" when task is with TL)
-        const shouldShow = isCurrentlyAssigned || isNextStageDoerAfterTLApproval || workedOnCurrentStage || 
-          (task.status === 'team-leader-review' && (workedOnCurrentStage || isNextStageDoer)) ||
-          workedOnCompletedStage || // Show completed stages too (will show "Stage Completed" status)
-          isNextStageDoer; // Show to next stage doer so they can see "Under TL Review"
+        const shouldShow = isCurrentlyAssigned || isNextStageDoerAfterTLApproval || isNextStageDoer || isCompletedStageDoer;
         
         if (shouldShow) {
           console.log('✅ Task matched:', {
@@ -1259,8 +1332,9 @@ export const UserTaskListWithWorksheet = ({
             assignedTo: task.assignedTo,
             status: task.status,
             isCurrentlyAssigned,
-            workedOnCompletedStage,
-            workedOnCurrentStage,
+            isNextStageDoerAfterTLApproval,
+            isNextStageDoer,
+            isCompletedStageDoer,
             currentStage: task.currentStage,
             stageHistory: task.stageHistory?.map(s => ({ stageOrder: s.stageOrder, userId: s.userId }))
           });
@@ -1388,6 +1462,37 @@ export const UserTaskListWithWorksheet = ({
   const handleShowCorrection = (task) => {
     setTaskForCorrection(task);
     setShowCorrectionModal(true);
+  };
+
+  const handleOpenDoubt = (task) => {
+    // Don't open if task is already on hold due to doubt
+    if (task.status === TASK_STATUS.ON_HOLD_DOUBT) {
+      alert('This task already has an open doubt. Please wait for the team leader to respond.');
+      return;
+    }
+    
+    // Check if there are existing open doubt threads for this task
+    try {
+      const existingThreads = DoubtService.getThreadByTaskId(task.id);
+      const openThread = existingThreads.find(thread => thread.status === 'open');
+      
+      if (openThread) {
+        alert('You already have an open doubt for this task. Please wait for the team leader to respond.');
+        return;
+      }
+    } catch (error) {
+      console.warn('Could not check existing doubts:', error);
+    }
+    
+    setTaskForDoubt(task);
+    setShowDoubtModal(true);
+  };
+
+  const handleDoubtSuccess = (payload) => {
+    console.log('✅ Doubt raised successfully:', payload);
+    setShowDoubtModal(false);
+    setTaskForDoubt(null);
+    loadMyTasks();
   };
 
   // Handle status change
@@ -1589,6 +1694,7 @@ export const UserTaskListWithWorksheet = ({
                   onStatusChange={handleStatusChange}
                   onViewWorksheet={handleViewWorksheet}
                   onShowCorrection={handleShowCorrection}
+                  onOpenDoubt={handleOpenDoubt}
                   isDarkMode={isDarkMode}
                   isCurrentlyAssigned={isCurrentlyAssigned}
                   currentUser={currentUser}
@@ -1625,6 +1731,19 @@ export const UserTaskListWithWorksheet = ({
           isDarkMode={isDarkMode}
         />
       )}
+
+      <AskDoubtModal
+        task={taskForDoubt}
+        categoryId={taskForDoubt?.categoryId || taskForDoubt?.category_id || taskForDoubt?.category}
+        currentUser={currentUser}
+        isOpen={showDoubtModal}
+        onClose={() => {
+          setShowDoubtModal(false);
+          setTaskForDoubt(null);
+        }}
+        onSuccess={handleDoubtSuccess}
+      />
+
     </div>
   );
 };

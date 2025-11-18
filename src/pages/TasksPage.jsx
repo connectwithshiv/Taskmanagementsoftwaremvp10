@@ -796,6 +796,8 @@ const TaskPage = ({ isDarkMode, onToggleDarkMode }) => {
                   <option value="in-progress">In Progress</option>
                   <option value="completed">Completed</option>
                   <option value="cancelled">Cancelled</option>
+                  <option value="on-hold-doubt">On Hold – Doubt Raised</option>
+                  <option value="doubt-answered">Doubt Answered</option>
                 </select>
               </div>
               

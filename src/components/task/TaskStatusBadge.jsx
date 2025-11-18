@@ -33,6 +33,20 @@ const TaskStatusBadge = ({ status, size = 'md', showIcon = true }) => {
       borderColor: 'border-red-300',
       icon: XCircle
     },
+    'on-hold-doubt': {
+      label: 'On Hold – Doubt Raised',
+      bgColor: 'bg-purple-100',
+      textColor: 'text-purple-700',
+      borderColor: 'border-purple-300',
+      icon: AlertCircle
+    },
+    'doubt-answered': {
+      label: 'Doubt Answered',
+      bgColor: 'bg-teal-100',
+      textColor: 'text-teal-700',
+      borderColor: 'border-teal-300',
+      icon: CheckCircle
+    },
     'submitted': {
       label: 'Submitted',
       bgColor: 'bg-yellow-100',

@@ -85,7 +85,7 @@ const TeamLeaderReviewModal = ({
       ? checklist.items.filter(item => tlChecklist[item.id]).map(item => item.id)
       : [];
     
-    await onApprove(feedback, approvedChecklistItems);
+    await onApprove(feedback, approvedChecklistItems, undefined);
     setIsProcessing(false);
   };
 
@@ -360,6 +360,8 @@ const TeamLeaderReviewModal = ({
               placeholder="Add your feedback or corrections..."
             />
           </SectionCard>
+
+          {/* Reopen Next Stage Option - REMOVED to avoid confusion */}
 
         </div>
 

@@ -459,7 +459,7 @@ const EarningsStatementPage = ({ isDarkMode = false }) => {
                                       <span className={`text-sm font-semibold ${
                                         isDarkMode ? 'text-green-400' : 'text-green-600'
                                       }`}>
-                                        +₹{earning.amount.toFixed(2)}
+                                        +₹{earning.amount.toFixed(3)}
                                       </span>
                                     </div>
                                     {earning.description && (

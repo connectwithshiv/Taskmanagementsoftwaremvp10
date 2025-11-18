@@ -7,16 +7,345 @@ import TaskStatusBadge from '../task/TaskStatusBadge';
 import getWorkflowStatusForRole from '../../utils/workflowStatusHelper';
 
 // Import UserDependencyService to check stage assignments
-let UserDependencyService = null;
-if (typeof window !== 'undefined' && window.UserDependencyService) {
-  UserDependencyService = window.UserDependencyService;
-} else {
-  try {
-    UserDependencyService = require('../../services/userDependencyService').default;
-  } catch (e) {
-    // Service not available
+import UserDependencyService from '../../services/userDependencyService';
+
+/**
+ * Get stage-specific display information (category, doer name, checker name, etc.)
+ * based on the viewing user's stage assignment, not the task's current stage
+ * CRITICAL: When a task is reopened, task-level properties reflect the reopened stage,
+ * so we must use stage-specific lookups to show correct information to other stage users
+ */
+const getStageSpecificDisplayInfo = (task, userId, role) => {
+  if (!task.workflowId || !task.userDependencyId || !UserDependencyService) {
+    // Non-workflow task - return current task info
+    return {
+      doerName: task.assignedToName,
+      checkerName: task.checkerName,
+      categoryName: task.categoryPath,
+      categoryId: task.categoryId
+    };
   }
-}
+
+  try {
+    const userIdString = String(userId);
+    const dependency = UserDependencyService.getUserDependencyById(task.userDependencyId);
+    if (!dependency || !dependency.stageAssignments) {
+      return {
+        doerName: task.assignedToName,
+        checkerName: task.checkerName,
+        categoryName: task.categoryPath,
+        categoryId: task.categoryId
+      };
+    }
+
+    // Find which stage this user is assigned to
+    let userStageOrder = null;
+    let stageAssignment = null;
+    
+    for (const assignment of dependency.stageAssignments) {
+      if (role === 'checker') {
+        if (String(assignment.checkerId) === userIdString) {
+          userStageOrder = assignment.stageOrder;
+          stageAssignment = assignment;
+          break;
+        }
+      } else if (role === 'doer') {
+        if (String(assignment.userId) === userIdString) {
+          userStageOrder = assignment.stageOrder;
+          stageAssignment = assignment;
+          break;
+        }
+      }
+    }
+
+    // If we found the user's stage assignment, use its details
+    if (stageAssignment) {
+      return {
+        doerName: stageAssignment.userName,
+        checkerName: stageAssignment.checkerName,
+        categoryName: stageAssignment.categoryName || task.categoryPath,
+        categoryId: stageAssignment.categoryId || task.categoryId,
+        stageOrder: userStageOrder
+      };
+    }
+
+    // Fallback to task-level properties if stage not found
+    return {
+      doerName: task.assignedToName,
+      checkerName: task.checkerName,
+      categoryName: task.categoryPath,
+      categoryId: task.categoryId
+    };
+  } catch (e) {
+    console.error('Error getting stage-specific display info:', e);
+    return {
+      doerName: task.assignedToName,
+      checkerName: task.checkerName,
+      categoryName: task.categoryPath,
+      categoryId: task.categoryId
+    };
+  }
+};
+
+/**
+ * Get stage-specific information for a user viewing a task
+ * Returns the correct doer name, submission date, etc. for the user's stage
+ */
+const getStageSpecificInfo = (task, userId, role) => {
+  if (!task.workflowId || !task.userDependencyId || !UserDependencyService) {
+    // Non-workflow task - return current task info
+    return {
+      doerName: task.assignedToName,
+      submissionDate: task.review?.submittedAt,
+      stageOrder: null
+    };
+  }
+
+  const userIdString = String(userId);
+  let userStageOrder = null;
+  let stageInfo = null;
+
+  // Find which stage this user is assigned to
+  try {
+    const dependency = UserDependencyService.getUserDependencyById(task.userDependencyId);
+    if (dependency && dependency.stageAssignments) {
+      // Find the stage where this user is assigned
+      for (const stageAssignment of dependency.stageAssignments) {
+        if (role === 'checker') {
+          if (String(stageAssignment.checkerId) === userIdString) {
+            userStageOrder = stageAssignment.stageOrder;
+            stageInfo = stageAssignment;
+            break;
+          }
+        } else if (role === 'doer') {
+          if (String(stageAssignment.userId) === userIdString) {
+            userStageOrder = stageAssignment.stageOrder;
+            stageInfo = stageAssignment;
+            break;
+          }
+        }
+      }
+    }
+  } catch (e) {
+    console.error('Error getting stage info:', e);
+  }
+
+  // DEBUG: Log stage comparison
+  console.log('🔍 getStageSpecificInfo for checker - START:', {
+    taskId: task.id,
+    taskTitle: task.title,
+    userId: userIdString,
+    role: role,
+    userStageOrder: userStageOrder,
+    taskCurrentStage: task.currentStage,
+    taskCurrentStageType: typeof task.currentStage,
+    userStageOrderType: typeof userStageOrder,
+    isCurrentStage: userStageOrder === task.currentStage,
+    isNextStage: userStageOrder && Number(userStageOrder) > Number(task.currentStage),
+    isCompletedStage: userStageOrder && Number(userStageOrder) < Number(task.currentStage),
+    taskAssignedTo: task.assignedTo,
+    taskReviewSubmittedAt: task.review?.submittedAt,
+    hasStageInfo: !!stageInfo
+  });
+
+  // If user is assigned to current stage, use current task info
+  if (userStageOrder && Number(userStageOrder) === Number(task.currentStage)) {
+    // User is on current stage
+    // CRITICAL: Only show submission badge if doer has actually submitted the task
+    // Hide submission badge when task is just assigned (status: 'pending')
+    let currentStageSubmissionDate = null;
+    let currentStageDoerName = task.assignedToName;
+    let checkerReviewDate = null; // Checker's own review/approval date
+    
+    // Only show submission date if task has been submitted (not 'pending')
+    // Check if task status indicates submission has occurred
+    const submittedStatuses = ['submitted', 'under-review', 'revision-required', 'initially-approved', 'finally-approved', 'completed', 'approved'];
+    const hasSubmitted = submittedStatuses.includes(task.status) || 
+                         (task.review?.submittedAt && task.status !== 'pending');
+    
+    if (hasSubmitted && task.review?.submittedAt) {
+      // Task has been submitted - show submission date and doer name
+      currentStageSubmissionDate = task.review.submittedAt;
+    } else {
+      // Task not submitted yet - don't show doer name or submission date
+      currentStageDoerName = null;
+    }
+    
+    // Get checker's own review/approval date (separate from doer's submission)
+    // CRITICAL: Only show review badge if THIS checker (current checker) has actually reviewed
+    // Must verify that task.review?.reviewedBy EXACTLY matches the current checker's ID
+    // This prevents next stage checkers from seeing previous stage checker's review badge
+    const currentCheckerId = String(userId);
+    const reviewerId = task.review?.reviewedBy ? String(task.review.reviewedBy) : null;
+    
+    // CRITICAL: Only show if the current checker is the one who actually reviewed
+    // Don't use task.checkerId because it changes when task moves to next stage
+    const isCurrentCheckerReviewed = reviewerId && currentCheckerId === reviewerId;
+    
+    if (task.review?.reviewedAt && isCurrentCheckerReviewed) {
+      // THIS checker has reviewed - show review date immediately
+      // Don't wait for team leader approval - show as soon as checker reviews
+      checkerReviewDate = task.review.reviewedAt;
+      console.log('✅ Current checker has reviewed - showing review date:', {
+        checkerReviewDate: checkerReviewDate,
+        currentCheckerId: currentCheckerId,
+        reviewerId: reviewerId,
+        match: currentCheckerId === reviewerId
+      });
+    } else {
+      // This checker hasn't reviewed yet - don't show review date
+      checkerReviewDate = null;
+      console.log('❌ Current checker has NOT reviewed yet - hiding review badge:', {
+        hasReviewedAt: !!task.review?.reviewedAt,
+        isCurrentCheckerReviewed: isCurrentCheckerReviewed,
+        currentCheckerId: currentCheckerId,
+        reviewerId: reviewerId,
+        match: currentCheckerId === reviewerId
+      });
+    }
+    
+    console.log('✅ Current stage checker - returning current task info:', {
+      userStageOrder: userStageOrder,
+      taskCurrentStage: task.currentStage,
+      taskStatus: task.status,
+      hasSubmitted: hasSubmitted,
+      submissionDate: currentStageSubmissionDate,
+      doerName: currentStageDoerName,
+      checkerReviewDate: checkerReviewDate,
+      hasReviewed: !!task.review?.reviewedAt
+    });
+    
+    return {
+      doerName: currentStageDoerName, // null if not submitted yet
+      submissionDate: currentStageSubmissionDate, // Doer's submission date (null if not submitted yet)
+      checkerReviewDate: checkerReviewDate, // Checker's own review/approval date (null if not reviewed yet)
+      stageOrder: userStageOrder,
+      stageInfo: stageInfo
+    };
+  }
+
+  // If user worked on a completed stage, get info from stageHistory ONLY
+  if (userStageOrder && Number(userStageOrder) < Number(task.currentStage) && task.stageHistory) {
+    console.log('🔍 Looking for stageHistory for completed stage:', {
+      userStageOrder: userStageOrder,
+      taskCurrentStage: task.currentStage,
+      stageHistoryLength: task.stageHistory.length,
+      stageHistoryEntries: task.stageHistory.map(h => ({
+        stageOrder: h.stageOrder,
+        stageOrderType: typeof h.stageOrder,
+        userName: h.userName,
+        approvedAt: h.approvedAt,
+        reviewedAt: h.reviewedAt
+      }))
+    });
+    
+    // Try to find stageHistory - handle both number and string comparisons
+    const stageHistory = task.stageHistory.find(h => {
+      const hStageOrder = Number(h.stageOrder);
+      const userStage = Number(userStageOrder);
+      return hStageOrder === userStage || String(h.stageOrder) === String(userStageOrder);
+    });
+    
+    if (stageHistory) {
+      // User worked on a completed stage - show their stage's info from stageHistory
+      // Doer's submission date (when doer submitted for this stage)
+      const doerSubmissionDate = stageHistory.approvedAt || stageHistory.reviewedAt;
+      // Checker's review date - only show if checker actually reviewed (has reviewedAt)
+      // CRITICAL: Only show if checker has actually reviewed, not just if stage is completed
+      let checkerReviewDate = null;
+      if (stageHistory.reviewedAt) {
+        // Checker has reviewed - show review date
+        checkerReviewDate = stageHistory.reviewedAt;
+      } else if (stageHistory.approvedAt && stageHistory.checkerId) {
+        // If approvedAt exists and checkerId is present, checker has reviewed
+        checkerReviewDate = stageHistory.approvedAt;
+      }
+      
+      console.log('✅ Completed stage checker - returning stageHistory info:', {
+        userStageOrder: userStageOrder,
+        taskCurrentStage: task.currentStage,
+        stageHistory: stageHistory,
+        doerName: stageHistory.userName || stageInfo?.userName,
+        submissionDate: doerSubmissionDate, // Doer's submission date
+        checkerReviewDate: checkerReviewDate, // Checker's review date (only if reviewed)
+        approvedAt: stageHistory.approvedAt,
+        reviewedAt: stageHistory.reviewedAt
+      });
+      return {
+        doerName: stageHistory.userName || stageInfo?.userName,
+        submissionDate: doerSubmissionDate, // Doer's submission date from stageHistory
+        checkerReviewDate: checkerReviewDate, // Checker's own review/approval date (null if not reviewed)
+        stageOrder: userStageOrder,
+        stageInfo: stageInfo
+      };
+    } else {
+      // Stage history not found for completed stage - don't show info
+      console.log('⚠️ Completed stage checker but no stageHistory found - returning null:', {
+        userStageOrder: userStageOrder,
+        taskCurrentStage: task.currentStage,
+        searchedStageOrder: userStageOrder,
+        availableStageOrders: task.stageHistory.map(h => h.stageOrder)
+      });
+      return {
+        doerName: null,
+        submissionDate: null,
+        checkerReviewDate: null,
+        stageOrder: userStageOrder,
+        stageInfo: stageInfo
+      };
+    }
+  }
+
+  // CRITICAL: If user is next stage checker (userStageOrder > task.currentStage)
+  // They should NOT see any submission info from previous/current stages
+  if (userStageOrder && Number(userStageOrder) > Number(task.currentStage)) {
+    console.log('🚫 NEXT STAGE CHECKER - returning null (no submission info):', {
+      userStageOrder: userStageOrder,
+      taskCurrentStage: task.currentStage,
+      comparison: `${userStageOrder} > ${task.currentStage}`
+    });
+    return {
+      doerName: null, // Next stage checker - don't show previous stage doer name
+      submissionDate: null, // Next stage checker - don't show previous stage submission date
+      checkerReviewDate: null, // Next stage checker - don't show previous stage review date
+      stageOrder: userStageOrder,
+      stageInfo: stageInfo
+    };
+  }
+
+  // If user is not on current stage and not completed stage and not next stage
+  // This shouldn't normally happen, but return null to be safe
+  if (userStageOrder && Number(userStageOrder) !== Number(task.currentStage)) {
+    console.log('🚫 User not on current stage (unknown case) - returning null:', {
+      userStageOrder: userStageOrder,
+      taskCurrentStage: task.currentStage
+    });
+    return {
+      doerName: null,
+      submissionDate: null,
+      checkerReviewDate: null,
+      stageOrder: userStageOrder,
+      stageInfo: stageInfo
+    };
+  }
+
+  // Fallback: If we can't determine the stage or userStageOrder is null
+  // This should NEVER happen for workflow tasks, but if it does, don't show any info
+  // CRITICAL: Do NOT fall back to current task info - that would show wrong stage's info
+  console.log('⚠️ Could not determine stage info - returning null (safe fallback):', {
+    userStageOrder: userStageOrder,
+    taskCurrentStage: task.currentStage,
+    hasWorkflowId: !!task.workflowId,
+    hasUserDependencyId: !!task.userDependencyId
+  });
+                return {
+                  doerName: null, // Always null for fallback - never show current task info
+                  submissionDate: null, // Always null for fallback - never show current task info
+                  checkerReviewDate: null, // Always null for fallback
+                  stageOrder: userStageOrder,
+                  stageInfo: stageInfo
+                };
+};
 
 /**
  * Checker Task List Component
@@ -57,24 +386,105 @@ const CheckerTaskList = ({
       });
       
       // Filter tasks where this checker is assigned OR worked on a COMPLETED stage
+      // CRITICAL: Do NOT show tasks to next stage checkers (they shouldn't see tasks until their stage starts)
       const myTasks = allTasks.filter(task => {
-        // Check if currently assigned as checker
-        const isCurrentlyAssigned = String(task.checkerId) === String(checkerId);
+        // CRITICAL: For workflow tasks, determine assignment based on stage, not task-level properties
+        // Task-level properties (task.checkerId) reflect the CURRENT stage (which may be reopened),
+        // so we must check the user's actual stage assignment
+        let isCurrentlyAssigned = false;
+        let isNextStageChecker = false;
+        let isCompletedStageChecker = false;
+        let userStageOrder = null;
+        
+        if (task.workflowId && task.userDependencyId && UserDependencyService) {
+          try {
+            const dependency = UserDependencyService.getUserDependencyById(task.userDependencyId);
+            if (dependency && dependency.stageAssignments) {
+              for (const stageAssignment of dependency.stageAssignments) {
+                if (String(stageAssignment.checkerId) === String(checkerId)) {
+                  userStageOrder = Number(stageAssignment.stageOrder);
+                  const taskCurrentStage = Number(task.currentStage);
+                  
+                  // Check if this stage was already completed (has 'stage-completed' status in history)
+                  const stageHistory = task.stageHistory?.find(h => Number(h.stageOrder) === userStageOrder);
+                  const isStageCompleted = stageHistory?.status === 'stage-completed';
+                  
+                  // User is "currently assigned" if their stage matches currentStage
+                  // BUT: If task is reopened, currentStage might be reset, so also check if stage is completed
+                  if (userStageOrder === taskCurrentStage) {
+                    // This is the current stage - checker is currently assigned
+                    isCurrentlyAssigned = true;
+                    console.log('✅ Current stage checker (currently assigned):', {
+                      taskTitle: task.title,
+                      checkerId: checkerId,
+                      checkerStageOrder: userStageOrder,
+                      taskCurrentStage: taskCurrentStage
+                    });
+                  } else if (userStageOrder > taskCurrentStage) {
+                    // This is a "next stage" checker
+                    if (isStageCompleted) {
+                      // But the stage was already completed, so show it (not a true "next stage")
+                      isCompletedStageChecker = true;
+                      console.log('✅ Completed stage checker (showing despite being "next" due to reopen):', {
+                        taskTitle: task.title,
+                        checkerId: checkerId,
+                        checkerStageOrder: userStageOrder,
+                        taskCurrentStage: taskCurrentStage,
+                        stageStatus: stageHistory?.status
+                      });
+                    } else {
+                      // True next stage (not completed yet) - filter out
+                      isNextStageChecker = true;
+                      console.log('🚫 Next stage checker filtered out (should not see task):', {
+                        taskTitle: task.title,
+                        checkerId: checkerId,
+                        checkerStageOrder: userStageOrder,
+                        taskCurrentStage: taskCurrentStage
+                      });
+                    }
+                  }
+                  break;
+                }
+              }
+            }
+          } catch (e) {
+            console.error('Error checking stage assignment:', e);
+          }
+        } else {
+          // Non-workflow task - use task-level checkerId
+          isCurrentlyAssigned = String(task.checkerId) === String(checkerId);
+        }
+        
+        // If this is a next stage checker (and NOT a completed stage), don't show the task
+        if (isNextStageChecker && !isCompletedStageChecker) {
+          return false;
+        }
         
         // For workflow tasks, check if checker worked on a COMPLETED stage (not current stage)
+        // CRITICAL: When a task is reopened, completed stages might appear as "next" due to currentStage reset
+        // But they should still be visible if they have 'stage-completed' status
         let workedOnCompletedStage = false;
         if (task.workflowId && task.userDependencyId && task.stageHistory && task.stageHistory.length > 0) {
-          // Check if checker worked on any stage that is LESS than currentStage (completed stage)
+          // Check if checker worked on any stage that is completed
+          // CRITICAL: Check stageHistory status, not just stageOrder comparison
+          // When a task is reopened, currentStage might be reset, but completed stages
+          // should still show if they have 'stage-completed' status in history
           workedOnCompletedStage = task.stageHistory.some(stage => {
             const stageCheckerId = stage.checkerId || stage.reviewedBy;
             const isCheckerMatch = String(stageCheckerId) === String(checkerId);
-            // Only count if this stage is completed (less than current stage)
-            const isCompletedStage = stage.stageOrder < task.currentStage;
+            // Stage is completed if it has 'stage-completed' status in history
+            // This is the ONLY reliable indicator when task is reopened
+            // Don't rely on stageOrder < currentStage because currentStage can be reset
+            const isCompletedStage = stage.status === 'stage-completed';
             return isCheckerMatch && isCompletedStage;
           });
         }
         
-        const matches = isCurrentlyAssigned || workedOnCompletedStage;
+        // Show task if:
+        // 1. Currently assigned to this stage, OR
+        // 2. Worked on a completed stage, OR
+        // 3. Is a completed stage checker (was filtered as "next" but is actually completed)
+        const matches = isCurrentlyAssigned || workedOnCompletedStage || isCompletedStageChecker;
         
         if (matches) {
           console.log('✅ Task matched:', task.title, 'checkerId:', task.checkerId, 'status:', task.status, 'correctionType:', task.correctionType, 'isCurrentlyAssigned:', isCurrentlyAssigned, 'workedOnCompletedStage:', workedOnCompletedStage, 'currentStage:', task.currentStage);
@@ -283,47 +693,122 @@ const CheckerTaskList = ({
 
             {/* Meta Info */}
             <div className="flex flex-wrap gap-4 text-sm">
-              {/* Category */}
-              {task.categoryPath && (
-                <div className={`flex items-center gap-2 px-3 py-1 rounded-lg ${
-                  isDarkMode ? 'bg-slate-700' : 'bg-gray-100'
-                }`}>
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
-                  </svg>
-                  <span className={isDarkMode ? 'text-gray-300' : 'text-gray-700'}>
-                    {task.categoryPath}
-                  </span>
-                </div>
-              )}
+              {/* Category - Use stage-specific category, not task-level */}
+              {(() => {
+                const displayInfo = getStageSpecificDisplayInfo(task, checkerId, 'checker');
+                return displayInfo.categoryName ? (
+                  <div className={`flex items-center gap-2 px-3 py-1 rounded-lg ${
+                    isDarkMode ? 'bg-slate-700' : 'bg-gray-100'
+                  }`}>
+                    <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z" />
+                    </svg>
+                    <span className={isDarkMode ? 'text-gray-300' : 'text-gray-700'}>
+                      {displayInfo.categoryName}
+                    </span>
+                  </div>
+                ) : null;
+              })()}
               
-              {/* Assigned To */}
-              {task.assignedToName && (
-                <div className={`flex items-center gap-2 px-3 py-1 rounded-lg ${
-                  isDarkMode ? 'bg-blue-900/30' : 'bg-blue-100'
-                }`}>
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
-                  </svg>
-                  <span className={isDarkMode ? 'text-blue-300' : 'text-blue-700'}>
-                    By: {task.assignedToName}
-                  </span>
-                </div>
-              )}
+              {(() => {
+                // Get stage-specific information for this checker
+                const stageInfo = getStageSpecificInfo(task, checkerId, 'checker');
+                const isCurrentStage = stageInfo.stageOrder && Number(stageInfo.stageOrder) === Number(task.currentStage);
+                const isCompletedStage = stageInfo.stageOrder && Number(stageInfo.stageOrder) < Number(task.currentStage);
+                const isNextStage = stageInfo.stageOrder && Number(stageInfo.stageOrder) > Number(task.currentStage);
+                
+                console.log('📊 Display stageInfo for checker:', {
+                  taskId: task.id,
+                  taskTitle: task.title,
+                  checkerId: checkerId,
+                  stageInfo: stageInfo,
+                  stageInfoStageOrder: stageInfo.stageOrder,
+                  taskCurrentStage: task.currentStage,
+                  taskStatus: task.status,
+                  isCurrentStage: isCurrentStage,
+                  isCompletedStage: isCompletedStage,
+                  isNextStage: isNextStage,
+                  willShowDoerName: !!stageInfo.doerName,
+                  willShowSubmissionDate: !!stageInfo.submissionDate,
+                  submissionDateValue: stageInfo.submissionDate,
+                  willShowReviewDate: !!stageInfo.checkerReviewDate,
+                  checkerReviewDateValue: stageInfo.checkerReviewDate,
+                  taskReviewReviewedAt: task.review?.reviewedAt,
+                  taskApprovedAt: task.approvedAt
+                });
+                
+                // CRITICAL: Next stage checkers should NEVER see submission badges
+                if (isNextStage) {
+                  console.log('🚫 NEXT STAGE CHECKER - Not showing any badges (userStageOrder > task.currentStage)');
+                  return null;
+                }
+                
+                // Also double-check: if submissionDate exists but user is not on current/completed stage, don't show it
+                // This is an extra safety check to prevent showing wrong stage's submission info
+                if (stageInfo.submissionDate && !isCurrentStage && !isCompletedStage) {
+                  console.log('🚫 Safety check: submissionDate exists but user not on current/completed stage - hiding badge', {
+                    stageInfoStageOrder: stageInfo.stageOrder,
+                    taskCurrentStage: task.currentStage,
+                    isCurrentStage: isCurrentStage,
+                    isCompletedStage: isCompletedStage,
+                    isNextStage: isNextStage
+                  });
+                  return null;
+                }
+                
+                // FINAL SAFETY CHECK: If stageOrder is greater than currentStage, definitely don't show badges
+                if (stageInfo.stageOrder && Number(stageInfo.stageOrder) > Number(task.currentStage)) {
+                  console.log('🚫 FINAL SAFETY: stageOrder > currentStage - hiding all badges');
+                  return null;
+                }
+                
+                return (
+                  <>
+                    {/* Assigned To - Show doer name for checker's stage */}
+                    {stageInfo.doerName && (
+                      <div className={`flex items-center gap-2 px-3 py-1 rounded-lg ${
+                        isDarkMode ? 'bg-blue-900/30' : 'bg-blue-100'
+                      }`}>
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                        </svg>
+                        <span className={isDarkMode ? 'text-blue-300' : 'text-blue-700'}>
+                          By: {stageInfo.doerName}
+                        </span>
+                      </div>
+                    )}
 
-              {/* Submission Date */}
-              {task.review?.submittedAt && (
-                <div className={`flex items-center gap-2 px-3 py-1 rounded-lg ${
-                  isDarkMode ? 'bg-green-900/30' : 'bg-green-100'
-                }`}>
-                  <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
-                  </svg>
-                  <span className={`text-xs ${isDarkMode ? 'text-green-300' : 'text-green-700'}`}>
-                    Submitted: {new Date(task.review.submittedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </div>
-              )}
+                    {/* Submission Date - Show doer's submission date as "Assigned" from checker's perspective */}
+                    {stageInfo.submissionDate && (
+                      <div className={`flex items-center gap-2 px-3 py-1 rounded-lg ${
+                        isDarkMode ? 'bg-green-900/30' : 'bg-green-100'
+                      }`}>
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                        </svg>
+                        <span className={`text-xs ${isDarkMode ? 'text-green-300' : 'text-green-700'}`}>
+                          Assigned: {new Date(stageInfo.submissionDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      </div>
+                    )}
+
+                    {/* Checker Review Date - Show checker's own review/approval date (separate from doer's submission) */}
+                    {/* CRITICAL: Only show if checker is on current stage (not next stage) AND has reviewed */}
+                    {stageInfo.checkerReviewDate && isCurrentStage && !isNextStage && (
+                      <div className={`flex items-center gap-2 px-3 py-1 rounded-lg ${
+                        isDarkMode ? 'bg-purple-900/30' : 'bg-purple-100'
+                      }`}>
+                        <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-6 9l2 2 4-4" />
+                        </svg>
+                        <span className={`text-xs ${isDarkMode ? 'text-purple-300' : 'text-purple-700'}`}>
+                          Reviewed: {new Date(stageInfo.checkerReviewDate).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', hour: '2-digit', minute: '2-digit' })}
+                        </span>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
 
               {/* Revision Count */}
               {task.revisedCount > 0 && (
@@ -343,62 +828,133 @@ const CheckerTaskList = ({
 
           {/* Actions */}
           <div className="flex flex-col gap-3 min-w-[140px]">
-            {/* Review Button */}
-            {(task.status === 'submitted' || task.status === 'under-review' || 
-              (task.status === 'revision-required' && (task.correctionType === 'checker' || task.correctionType === 'both'))) && (
-              <button
-                onClick={() => handleReviewTask(task)}
-                className={`px-5 py-2.5 rounded-lg text-sm font-semibold transition-all duration-200 flex items-center justify-center gap-2 ${
-                  task.status === 'revision-required' 
-                    ? 'bg-orange-600 hover:bg-orange-700 text-white'
-                    : 'bg-blue-600 hover:bg-blue-700 text-white'
-                } shadow-md hover:shadow-lg transform hover:-translate-y-0.5`}
-              >
-                <CheckCircle size={20} />
-                {task.status === 'revision-required' ? 'Review Corrections' : 'Review Task'}
-              </button>
-            )}
+            {(() => {
+              // CRITICAL: Determine if this checker's stage is completed
+              // Use stageHistory to check if this checker's stage has 'stage-completed' status
+              const stageInfo = getStageSpecificInfo(task, checkerId, 'checker');
+              const userStageOrder = stageInfo.stageOrder;
+              const taskCurrentStage = Number(task.currentStage);
+              const isCurrentStage = userStageOrder && Number(userStageOrder) === taskCurrentStage;
+              
+              // Check if this checker's stage is completed
+              let isCompletedStage = false;
+              if (task.workflowId && task.userDependencyId && task.stageHistory && userStageOrder) {
+                const stageHistory = task.stageHistory.find(h => Number(h.stageOrder) === Number(userStageOrder));
+                isCompletedStage = stageHistory?.status === 'stage-completed';
+              }
+              
+              console.log('🔍 Checker button visibility check:', {
+                taskTitle: task.title,
+                checkerId: checkerId,
+                userStageOrder: userStageOrder,
+                taskCurrentStage: taskCurrentStage,
+                isCurrentStage: isCurrentStage,
+                isCompletedStage: isCompletedStage,
+                taskStatus: task.status,
+                workflowStatus: workflowStatus
+              });
+              
+              // If this checker's stage is completed, only show "Stage Completed" status
+              // Do NOT show action buttons (Review, Review Corrections, etc.)
+              if (isCompletedStage && !isCurrentStage) {
+                return (
+                  <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
+                    isDarkMode ? 'bg-green-900/30 text-green-400' : 'bg-green-100 text-green-700'
+                  }`}>
+                    <CheckCircle size={20} />
+                    Stage Completed
+                  </div>
+                );
+              }
+              
+              // Only show action buttons if checker is on CURRENT stage (not completed stage)
+              // Review Button - only for current stage
+              if (isCurrentStage && (task.status === 'submitted' || task.status === 'under-review' || 
+                (task.status === 'revision-required' && (task.correctionType === 'checker' || task.correctionType === 'both')))) {
+                return (
+                  <button
+                    onClick={() => handleReviewTask(task)}
+                    className={`px-5 py-2.5 rounded-lg text-sm font-semibold transition-all duration-200 flex items-center justify-center gap-2 ${
+                      task.status === 'revision-required' 
+                        ? 'bg-orange-600 hover:bg-orange-700 text-white'
+                        : 'bg-blue-600 hover:bg-blue-700 text-white'
+                    } shadow-md hover:shadow-lg transform hover:-translate-y-0.5`}
+                  >
+                    <CheckCircle size={20} />
+                    {task.status === 'revision-required' ? 'Review Corrections' : 'Review Task'}
+                  </button>
+                );
+              }
+              
+              // Locked Info - Only show for current stage checker, not completed stages
+              if (isCurrentStage && (task.status === 'pending' || task.status === 'in-progress')) {
+                return (
+                  <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
+                    isDarkMode ? 'bg-slate-700 text-gray-400' : 'bg-gray-100 text-gray-600'
+                  }`}>
+                    <AlertCircle size={20} />
+                    Not Submitted
+                  </div>
+                );
+              }
+              
+              return null;
+            })()}
 
-            {/* Locked Info */}
-            {(task.status === 'pending' || task.status === 'in-progress') && (
-              <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
-                isDarkMode ? 'bg-slate-700 text-gray-400' : 'bg-gray-100 text-gray-600'
-              }`}>
-                <AlertCircle size={20} />
-                Not Submitted
-              </div>
-            )}
 
-
-            {/* Status Message - Show workflow status if available */}
-            {workflowStatus && (
-              <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
-                workflowStatus.includes('Pending') || workflowStatus.includes('Awaiting')
-                  ? isDarkMode ? 'bg-yellow-900/30 text-yellow-400' : 'bg-yellow-100 text-yellow-700'
-                  : workflowStatus.includes('Completed') || workflowStatus.includes('Approved')
-                  ? isDarkMode ? 'bg-green-900/30 text-green-400' : 'bg-green-100 text-green-700'
-                  : workflowStatus.includes('Corrections Required')
-                  ? isDarkMode ? 'bg-orange-900/30 text-orange-400' : 'bg-orange-100 text-orange-700'
-                  : isDarkMode ? 'bg-blue-900/30 text-blue-400' : 'bg-blue-100 text-blue-700'
-              }`}>
-                <CheckCircle size={20} />
-                {workflowStatus}
-              </div>
-            )}
-            
-            {/* Fallback Reviewed Status for non-workflow tasks */}
-            {!workflowStatus && (task.status === 'approved' || 
-              (task.status === 'revision-required' && task.correctionType === 'doer') ||
-              (task.status === 'finally-approved')) && (
-              <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
-                task.status === 'approved' || task.status === 'finally-approved'
-                  ? isDarkMode ? 'bg-green-900/30 text-green-400' : 'bg-green-100 text-green-700'
-                  : isDarkMode ? 'bg-orange-900/30 text-orange-400' : 'bg-orange-100 text-orange-700'
-              }`}>
-                <CheckCircle size={20} />
-                {task.status === 'finally-approved' ? 'Completed' : 'Reviewed'}
-              </div>
-            )}
+            {/* Status Message - Show workflow status if available, but only if not on completed stage */}
+            {(() => {
+              const stageInfo = getStageSpecificInfo(task, checkerId, 'checker');
+              const userStageOrder = stageInfo.stageOrder;
+              
+              // Check if this checker's stage is completed
+              let isCompletedStage = false;
+              if (task.workflowId && task.userDependencyId && task.stageHistory && userStageOrder) {
+                const stageHistory = task.stageHistory.find(h => Number(h.stageOrder) === Number(userStageOrder));
+                isCompletedStage = stageHistory?.status === 'stage-completed';
+              }
+              
+              // Don't show workflow status message if stage is completed (already showing "Stage Completed" button above)
+              if (isCompletedStage) {
+                return null;
+              }
+              
+              // Show workflow status for current stage
+              if (workflowStatus) {
+                return (
+                  <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
+                    workflowStatus.includes('Pending') || workflowStatus.includes('Awaiting')
+                      ? isDarkMode ? 'bg-yellow-900/30 text-yellow-400' : 'bg-yellow-100 text-yellow-700'
+                      : workflowStatus.includes('Completed') || workflowStatus.includes('Approved')
+                      ? isDarkMode ? 'bg-green-900/30 text-green-400' : 'bg-green-100 text-green-700'
+                      : workflowStatus.includes('Corrections Required')
+                      ? isDarkMode ? 'bg-orange-900/30 text-orange-400' : 'bg-orange-100 text-orange-700'
+                      : isDarkMode ? 'bg-blue-900/30 text-blue-400' : 'bg-blue-100 text-blue-700'
+                  }`}>
+                    <CheckCircle size={20} />
+                    {workflowStatus}
+                  </div>
+                );
+              }
+              
+              // Fallback Reviewed Status for non-workflow tasks
+              if (task.status === 'approved' || 
+                (task.status === 'revision-required' && task.correctionType === 'doer') ||
+                (task.status === 'finally-approved')) {
+                return (
+                  <div className={`px-5 py-2.5 rounded-lg text-sm font-semibold flex items-center justify-center gap-2 ${
+                    task.status === 'approved' || task.status === 'finally-approved'
+                      ? isDarkMode ? 'bg-green-900/30 text-green-400' : 'bg-green-100 text-green-700'
+                      : isDarkMode ? 'bg-orange-900/30 text-orange-400' : 'bg-orange-100 text-orange-700'
+                  }`}>
+                    <CheckCircle size={20} />
+                    {task.status === 'finally-approved' ? 'Completed' : 'Reviewed'}
+                  </div>
+                );
+              }
+              
+              return null;
+            })()}
           </div>
         </div>
       </div>

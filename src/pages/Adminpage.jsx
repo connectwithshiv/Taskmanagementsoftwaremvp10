@@ -3,6 +3,7 @@ import { Card } from '../components/shared/Card';
 import { Button } from '../components/shared/Button';
 import { Download, Upload, Trash2, AlertCircle, CheckCircle } from 'lucide-react';
 import { StorageManager } from '../services/dataService';
+import DoubtAdminPanel from '../components/doubt/DoubtAdminPanel';
 
 export const AdminPage = () => {
   const [message, setMessage] = useState(null);
@@ -85,6 +86,8 @@ export const AdminPage = () => {
           </span>
         </div>
       )}
+
+      <DoubtAdminPanel />
 
       <div className="grid grid-cols-2 gap-4">
         {/* Data Management */}

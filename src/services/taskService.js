@@ -13,6 +13,8 @@ export const TASK_STATUS = {
   IN_PROGRESS: 'in-progress',
   COMPLETED: 'completed',
   CANCELLED: 'cancelled',
+  ON_HOLD_DOUBT: 'on-hold-doubt',
+  DOUBT_ANSWERED: 'doubt-answered',
   SUBMITTED: 'submitted', // Submitted for review
   UNDER_REVIEW: 'under-review', // Admin is reviewing
   APPROVED: 'approved', // Admin approved
@@ -108,6 +110,7 @@ const TaskService = {
         approvedBy: null,
         approvedAt: null,
         revisedCount: 0,
+        doubtState: null,
         // Workflow fields
         workflowId: taskData.workflowId || null,
         workflowName: taskData.workflowName || null,
@@ -323,6 +326,155 @@ const TaskService = {
       };
     } catch (error) {
       console.error('Error updating task status:', error);
+      return { 
+        success: false, 
+        message: error.message 
+      };
+    }
+  },
+
+  // Put task on hold due to doubt
+  markDoubtRaised: (taskId, threadId, raisedBy = 'system') => {
+    try {
+      const taskIndex = tasks.findIndex(t => t.id === taskId);
+      if (taskIndex === -1) {
+        return {
+          success: false,
+          message: 'Task not found'
+        };
+      }
+
+      const now = new Date().toISOString();
+      const task = tasks[taskIndex];
+      const previousStatus = task.status;
+
+      tasks[taskIndex] = {
+        ...task,
+        status: TASK_STATUS.ON_HOLD_DOUBT,
+        updatedAt: now,
+        updatedBy: raisedBy,
+        doubtState: {
+          threadId,
+          raisedBy,
+          raisedAt: now,
+          previousStatus,
+          answeredAt: null,
+          answeredBy: null
+        },
+        logs: [
+          ...(task.logs || []),
+          {
+            action: 'doubt_raised',
+            timestamp: now,
+            performedBy: raisedBy,
+            details: `Doubt raised (thread ${threadId}) - status set to on-hold`
+          }
+        ]
+      };
+
+      saveTasks();
+      return {
+        success: true,
+        task: tasks[taskIndex],
+        message: 'Task marked as on hold (doubt)'
+      };
+    } catch (error) {
+      console.error('Error marking doubt raised:', error);
+      return {
+        success: false,
+        message: error.message
+      };
+    }
+  },
+
+  // Resolve doubt and restore status
+  markDoubtResolved: (taskId, answeredBy = 'system', options = {}) => {
+    try {
+      // Handle both string and number ID comparisons
+      const taskIdStr = String(taskId || '').trim();
+      const taskIndex = tasks.findIndex(t => {
+        const tIdStr = String(t.id || '').trim();
+        return tIdStr === taskIdStr && taskIdStr !== '';
+      });
+      
+      if (taskIndex === -1) {
+        console.error('Task not found in markDoubtResolved:', {
+          providedTaskId: taskId,
+          allTaskIds: tasks.map(t => ({ id: t.id, title: t.title, status: t.status }))
+        });
+        return {
+          success: false,
+          message: 'Task not found'
+        };
+      }
+
+      const task = tasks[taskIndex];
+      const now = new Date().toISOString();
+      const previousStatus = task.doubtState?.previousStatus || TASK_STATUS.IN_PROGRESS;
+      const shouldRestore = options.restorePreviousStatus !== false;
+      const keepOnHold = options.keepOnHold === true;
+
+      let nextStatus;
+      if (shouldRestore) {
+        nextStatus = previousStatus;
+      } else if (keepOnHold) {
+        nextStatus = TASK_STATUS.ON_HOLD_DOUBT;
+      } else {
+        nextStatus = TASK_STATUS.DOUBT_ANSWERED;
+      }
+
+      tasks[taskIndex] = {
+        ...task,
+        status: nextStatus,
+        updatedAt: now,
+        updatedBy: answeredBy,
+        doubtState: task.doubtState
+          ? {
+              ...task.doubtState,
+              answeredAt: now,
+              answeredBy
+            }
+          : null,
+        logs: [
+          ...(task.logs || []),
+          {
+            action: 'doubt_resolved',
+            timestamp: now,
+            performedBy: answeredBy,
+            details: `Doubt resolved, status ${
+              shouldRestore ? 'restored to previous value'
+                : keepOnHold ? 'kept on hold for follow-up'
+                : 'set to doubt-answered'
+            }`
+          }
+        ]
+      };
+
+      saveTasks();
+      
+      // Dispatch event to notify all components of the update
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('tasksUpdated', {
+          detail: {
+            taskId: taskIdStr,
+            action: 'doubt_resolved',
+            newStatus: nextStatus
+          }
+        }));
+        console.log('✅ Task doubt resolved event dispatched:', {
+          taskId: taskIdStr,
+          newStatus: nextStatus,
+          hasFollowUps: keepOnHold
+        });
+      }
+      
+      return {
+        success: true,
+        task: tasks[taskIndex],
+        message: 'Task doubt resolved'
+      };
+    } catch (error) {
+      console.error('Error marking doubt resolved:', error);
       return { 
         success: false, 
         message: error.message 
@@ -1566,8 +1718,13 @@ const TaskService = {
 
   /**
    * Team Leader approves initially approved task
+   * @param {string} taskId - Task ID
+   * @param {string} teamLeaderId - Team Leader ID
+   * @param {string} adminFeedback - Feedback from team leader
+   * @param {string[]} approvedChecklistItems - List of approved checklist item IDs
+   * @param {boolean} reopenNextStage - If true and task is reopened, activate next stage. If false, just mark current stage as completed.
    */
-  teamLeaderApprove: (taskId, teamLeaderId, adminFeedback = null, approvedChecklistItems = []) => {
+  teamLeaderApprove: (taskId, teamLeaderId, adminFeedback = null, approvedChecklistItems = [], reopenNextStage = undefined) => {
     try {
       const taskIndex = tasks.findIndex(t => t.id === taskId);
       
@@ -1609,13 +1766,98 @@ const TaskService = {
         // If status is TEAM_LEADER_REVIEW, this means the checker approved the current stage
         // and the task is waiting for team leader approval before moving to next stage
         const isWaitingForTeamLeaderApproval = task.status === TASK_STATUS.TEAM_LEADER_REVIEW;
+        const isReopenedTask = task.isReopened || task.reopenedAt;
+        const reopenReturnState = task.reopenReturnState;
         
         console.log('🔍 Workflow team leader approval:', {
           currentStage: task.currentStage,
           status: task.status,
           isWaitingForTeamLeaderApproval: isWaitingForTeamLeaderApproval,
+          isReopenedTask: isReopenedTask,
+          reopenNextStage: reopenNextStage,
           taskId: task.id
         });
+
+        // If this is a reopened task, restore previous workflow state rather than forcing a stage advance
+        if (isReopenedTask && reopenReturnState) {
+          console.log('✅ Reopened task - restoring previous workflow state after approval', {
+            taskId: task.id,
+            reopenedStage: task.currentStage,
+            returnState: reopenReturnState
+          });
+
+          const completedStage = task.currentStage;
+          const currentStageAssignment = UserDependencyService.getStageAssignment(
+            task.userDependencyId,
+            completedStage
+          );
+          
+          const updatedStageHistory = (task.stageHistory || []).map(stage => {
+            if (Number(stage.stageOrder) === Number(completedStage)) {
+              return {
+                ...stage,
+                teamLeaderId: teamLeaderId,
+                teamLeaderName: task.teamLeaderName || currentStageAssignment?.teamLeaderName || null,
+                teamLeaderApprovedAt: now,
+                teamLeaderApprovedBy: teamLeaderId,
+                teamLeaderFeedback: adminFeedback,
+                teamLeaderApprovedChecklistItems: approvedChecklistItems,
+                status: 'stage-completed',
+                reopenedAt: null,
+                reopenedBy: null
+              };
+            }
+            return stage;
+          });
+          
+          const restoredStage = reopenReturnState.stage ?? completedStage;
+          const restoredStatus = reopenReturnState.status ?? TASK_STATUS.TEAM_LEADER_REVIEW;
+
+          tasks[taskIndex] = {
+            ...task,
+            status: restoredStatus,
+            currentStage: restoredStage,
+            categoryId: reopenReturnState.categoryId ?? task.categoryId,
+            categoryPath: reopenReturnState.categoryPath ?? task.categoryPath,
+            assignedTo: reopenReturnState.assignedTo ?? task.assignedTo,
+            assignedToName: reopenReturnState.assignedToName ?? task.assignedToName,
+            checkerId: reopenReturnState.checkerId ?? task.checkerId,
+            checkerName: reopenReturnState.checkerName ?? task.checkerName,
+            teamLeaderId: reopenReturnState.teamLeaderId ?? task.teamLeaderId,
+            teamLeaderName: reopenReturnState.teamLeaderName ?? task.teamLeaderName,
+            stageHistory: updatedStageHistory,
+            isReopened: false,
+            reopenedAt: null,
+            reopenedBy: null,
+            reopenReturnState: null,
+            review: {
+              ...task.review,
+              teamLeaderReviewedAt: now,
+              teamLeaderReviewedBy: teamLeaderId,
+              teamLeaderFeedback: adminFeedback,
+              finallyApproved: true,
+              teamLeaderApprovedChecklistItems: approvedChecklistItems
+            },
+            logs: [
+              ...(task.logs || []),
+              {
+                action: 'stage_recompleted_after_reopen',
+                timestamp: now,
+                performedBy: teamLeaderId,
+                details: `Stage ${completedStage} completed after reopen; workflow restored to stage ${restoredStage}`
+              }
+            ]
+          };
+          
+          saveTasks();
+          
+          return {
+            success: true,
+            task: tasks[taskIndex],
+            message: 'Stage marked as completed successfully after reopen',
+            isWorkflowComplete: false
+          };
+        }
 
         // If waiting for team leader approval, move task to next stage
         if (isWaitingForTeamLeaderApproval) {
@@ -1765,6 +2007,24 @@ const TaskService = {
                 console.error('Stack trace:', payoutError.stack);
               }
               
+              // CRITICAL: Update stageHistory to store team leader info for the completed stage
+              // This allows team leaders to see all stages they were assigned to, even after approval
+              const updatedStageHistory = (task.stageHistory || []).map(stage => {
+                if (stage.stageOrder === completedStage) {
+                  return {
+                    ...stage,
+                    teamLeaderId: teamLeaderId, // Store team leader who approved this stage
+                    teamLeaderName: task.teamLeaderName || currentStageAssignment?.teamLeaderName || null,
+                    teamLeaderApprovedAt: now,
+                    teamLeaderApprovedBy: teamLeaderId,
+                    teamLeaderFeedback: adminFeedback,
+                    teamLeaderApprovedChecklistItems: approvedChecklistItems,
+                    status: 'stage-completed' // Mark as stage completed
+                  };
+                }
+                return stage;
+              });
+              
               // NOW move to next stage and assign to next stage doer/checker
               tasks[taskIndex] = {
                 ...task,
@@ -1783,7 +2043,12 @@ const TaskService = {
                 currentStage: nextStageToUse.stageOrder, // Move to next stage
                 teamLeaderId: nextStageToUse.teamLeaderId || null, // Get team leader for next stage (if any)
                 teamLeaderName: nextStageToUse.teamLeaderName || null,
+                stageHistory: updatedStageHistory, // Update stage history with team leader info
                 revisedCount: 0, // Reset revision count for next stage
+                // Clear reopened flags if this was a reopened task
+                isReopened: false,
+                reopenedAt: null,
+                reopenedBy: null,
                 review: {
                   ...task.review,
                   teamLeaderReviewedAt: now,
@@ -1795,10 +2060,14 @@ const TaskService = {
                 logs: [
                   ...(task.logs || []),
                   {
-                    action: 'stage_activated_after_tl_approval',
+                    action: isReopenedTask && reopenNextStage === true 
+                      ? 'stage_activated_after_reopen_with_next_stage'
+                      : 'stage_activated_after_tl_approval',
                     timestamp: now,
                     performedBy: teamLeaderId,
-                    details: `Team leader approved stage ${completedStage}, task moved to stage ${nextStageToUse.stageOrder} and assigned to ${nextStageToUse.userName} - Status set to PENDING (FALLBACK METHOD)`
+                    details: isReopenedTask && reopenNextStage === true
+                      ? `Team leader approved reopened stage ${completedStage}, task moved to stage ${nextStageToUse.stageOrder} and assigned to ${nextStageToUse.userName} - Status set to PENDING (FALLBACK METHOD)`
+                      : `Team leader approved stage ${completedStage}, task moved to stage ${nextStageToUse.stageOrder} and assigned to ${nextStageToUse.userName} - Status set to PENDING (FALLBACK METHOD)`
                   }
                 ]
               };
@@ -1868,6 +2137,24 @@ const TaskService = {
               (task.stageHistory && task.stageHistory.length > 0 ? task.stageHistory[task.stageHistory.length - 1].userId : null);
             const completedStageCategoryId = currentStageAssignment?.categoryId || task.categoryId;
             
+            // CRITICAL: Update stageHistory to store team leader info for the final stage
+            // This allows team leaders to see all stages they were assigned to, even after approval
+            const updatedStageHistory = (task.stageHistory || []).map(stage => {
+              if (stage.stageOrder === task.currentStage) {
+                return {
+                  ...stage,
+                  teamLeaderId: teamLeaderId, // Store team leader who approved this stage
+                  teamLeaderName: task.teamLeaderName || currentStageAssignment?.teamLeaderName || null,
+                  teamLeaderApprovedAt: now,
+                  teamLeaderApprovedBy: teamLeaderId,
+                  teamLeaderFeedback: adminFeedback,
+                  teamLeaderApprovedChecklistItems: approvedChecklistItems,
+                  status: 'stage-completed' // Mark as stage completed
+                };
+              }
+              return stage;
+            });
+            
             // Mark as finally approved
             tasks[taskIndex] = {
               ...task,
@@ -1878,6 +2165,7 @@ const TaskService = {
               approvedAt: now,
               completedDate: now, // Last stage - workflow is complete
               isWorkflowComplete: true,
+              stageHistory: updatedStageHistory, // Update stage history with team leader info
               review: {
                 ...task.review,
                 teamLeaderReviewedAt: now,
@@ -2084,6 +2372,24 @@ const TaskService = {
             console.error('Stack trace:', payoutError.stack);
           }
           
+          // CRITICAL: Update stageHistory to store team leader info for the completed stage
+          // This allows team leaders to see all stages they were assigned to, even after approval
+          const updatedStageHistory = (task.stageHistory || []).map(stage => {
+            if (stage.stageOrder === completedStage) {
+              return {
+                ...stage,
+                teamLeaderId: teamLeaderId, // Store team leader who approved this stage
+                teamLeaderName: task.teamLeaderName || currentStageAssignment?.teamLeaderName || null,
+                teamLeaderApprovedAt: now,
+                teamLeaderApprovedBy: teamLeaderId,
+                teamLeaderFeedback: adminFeedback,
+                teamLeaderApprovedChecklistItems: approvedChecklistItems,
+                status: 'stage-completed' // Mark as stage completed
+              };
+            }
+            return stage;
+          });
+          
           // NOW move to next stage and assign to next stage doer/checker
           tasks[taskIndex] = {
             ...task,
@@ -2102,7 +2408,12 @@ const TaskService = {
             currentStage: nextStage.stageOrder, // Move to next stage
             teamLeaderId: nextStage.teamLeaderId || null, // Get team leader for next stage (if any)
             teamLeaderName: nextStage.teamLeaderName || null,
+            stageHistory: updatedStageHistory, // Update stage history with team leader info
             revisedCount: 0, // Reset revision count for next stage
+            // Clear reopened flags if this was a reopened task
+            isReopened: false,
+            reopenedAt: null,
+            reopenedBy: null,
             review: {
               ...task.review,
               teamLeaderReviewedAt: now,
@@ -2114,10 +2425,14 @@ const TaskService = {
             logs: [
               ...(task.logs || []),
               {
-                action: 'stage_activated_after_tl_approval',
+                action: isReopenedTask && reopenNextStage === true 
+                  ? 'stage_activated_after_reopen_with_next_stage'
+                  : 'stage_activated_after_tl_approval',
                 timestamp: now,
                 performedBy: teamLeaderId,
-                details: `Team leader approved stage ${completedStage}, task moved to stage ${nextStage.stageOrder} and assigned to ${nextStage.userName} - Status set to PENDING`
+                details: isReopenedTask && reopenNextStage === true
+                  ? `Team leader approved reopened stage ${completedStage}, task moved to stage ${nextStage.stageOrder} and assigned to ${nextStage.userName} - Status set to PENDING`
+                  : `Team leader approved stage ${completedStage}, task moved to stage ${nextStage.stageOrder} and assigned to ${nextStage.userName} - Status set to PENDING`
               }
             ]
           };
@@ -2168,85 +2483,232 @@ const TaskService = {
           return { 
             success: true, 
             task: tasks[taskIndex],
-            message: `Team leader approved, task moved to stage ${nextStage.stageOrder} and assigned to ${nextStage.userName}`,
-            isWorkflowComplete: false
+            message: 'Task moved to next stage successfully'
           };
         }
-      } else {
-        // Not a workflow task - mark as finally approved
-        console.log('✅ Non-workflow task - marking as FINALLY_APPROVED');
       }
 
-      // Last stage or non-workflow task - mark as finally approved and complete
-      console.log('⚠️ Setting task to FINALLY_APPROVED (last stage or non-workflow)');
+      // If there is no next stage, mark task as completed
+      console.log('✅ No next stage - marking as COMPLETED');
+      
+      // Get current stage assignment for updating stage history
+      const currentStageAssignment = UserDependencyService.getStageAssignment(
+        task.userDependencyId,
+        task.currentStage
+      );
+      
+      // Update stageHistory to store team leader info for the final stage
+      const updatedStageHistory = (task.stageHistory || []).map(stage => {
+        if (stage.stageOrder === task.currentStage) {
+          return {
+            ...stage,
+            teamLeaderId: teamLeaderId,
+            teamLeaderName: task.teamLeaderName || currentStageAssignment?.teamLeaderName || null,
+            teamLeaderApprovedAt: now,
+            teamLeaderApprovedBy: teamLeaderId,
+            teamLeaderFeedback: adminFeedback,
+            teamLeaderApprovedChecklistItems: approvedChecklistItems,
+            status: 'stage-completed'
+          };
+        }
+        return stage;
+      });
+      
       tasks[taskIndex] = {
         ...task,
-        status: TASK_STATUS.FINALLY_APPROVED,
+        status: TASK_STATUS.COMPLETED,
         updatedAt: now,
         updatedBy: teamLeaderId,
-        approvedBy: teamLeaderId,
-        approvedAt: now,
         completedDate: now,
         isWorkflowComplete: true,
+        stageHistory: updatedStageHistory,
         review: {
           ...task.review,
-          teamLeaderReviewedAt: now,
-          teamLeaderReviewedBy: teamLeaderId,
-          teamLeaderFeedback: adminFeedback,
-          finallyApproved: true,
-          teamLeaderApprovedChecklistItems: approvedChecklistItems
+          reviewedAt: now,
+          reviewedBy: teamLeaderId,
+          approved: true,
+          adminFeedback: adminFeedback,
+          approvedChecklistItems: approvedChecklistItems
         },
         logs: [
           ...(task.logs || []),
           {
-            action: 'finally_approved',
+            action: 'workflow_completed',
             timestamp: now,
             performedBy: teamLeaderId,
-            details: 'Task finally approved by team leader'
+            details: `Workflow completed at stage ${task.currentStage}`
           }
         ]
       };
 
       saveTasks();
-      
-      // Calculate and add payouts for final approval
-      try {
-        console.log('💰 Starting payout calculation for team leader final approval');
-        
-        // Calculate doer earnings (full amount when finally approved)
-        const doerEarnings = RateManagerService.calculateDoerEarnings(task.categoryId);
-        console.log('📊 Doer earnings calculated:', doerEarnings);
-        
-        if (doerEarnings > 0 && task.assignedTo) {
-          const result = WalletService.addEarnings({
-            userId: task.assignedTo,
-            amount: doerEarnings,
-            source: 'task_completion',
-            taskId: task.id,
-            categoryId: task.categoryId,
-            description: `Task finally approved by team leader: ${task.title}`,
-            metadata: { approvedAt: now, approvedBy: teamLeaderId, finalApproval: true }
-          });
-          console.log('✅ Doer payout result:', result);
-        }
 
-        // Note: Checker earnings already processed at initial approval stage
-      } catch (payoutError) {
-        console.error('❌ Error calculating payouts:', payoutError);
-        console.error('Stack trace:', payoutError.stack);
-      }
-      
-      return { 
-        success: true, 
+      return {
+        success: true,
         task: tasks[taskIndex],
-        message: 'Task finally approved successfully'
+        message: 'Task moved to next stage successfully'
       };
     } catch (error) {
-      console.error('Error in team leader approval:', error);
-      return { 
-        success: false, 
-        message: error.message 
+      console.error('Error teamLeaderApprove:', error);
+      return {
+        success: false,
+        message: error.message
       };
+    }
+  },
+
+  /**
+   * Team Leader reopens a completed/approved task stage
+   */
+  teamLeaderReopen: (taskId, teamLeaderId, stageNumber = null) => {
+    try {
+      const taskIndex = tasks.findIndex(t => t.id === taskId);
+
+      if (taskIndex === -1) {
+        return { success: false, message: 'Task not found' };
+      }
+
+      const now = new Date().toISOString();
+      const task = tasks[taskIndex];
+      const teamLeaderIdStr = String(teamLeaderId);
+
+      // Determine which stage to reopen
+      let stageToReopen = null;
+      if (task.workflowId && task.userDependencyId) {
+        if (stageNumber !== null && stageNumber !== undefined) {
+          stageToReopen = Number(stageNumber);
+        } else {
+          const completedStageHistory = task.stageHistory?.find(h => 
+            h.teamLeaderId && String(h.teamLeaderId) === teamLeaderIdStr && h.status === 'stage-completed'
+          );
+          stageToReopen = completedStageHistory ? completedStageHistory.stageOrder : task.currentStage;
+        }
+
+        const stageAssignment = UserDependencyService.getStageAssignment(task.userDependencyId, stageToReopen);
+        if (!stageAssignment) {
+          return { success: false, message: `Stage ${stageToReopen} assignment not found` };
+        }
+
+        if (!stageAssignment.teamLeaderId || String(stageAssignment.teamLeaderId) !== teamLeaderIdStr) {
+          return { success: false, message: `Only the assigned team leader for stage ${stageToReopen} can reopen this stage` };
+        }
+
+        const stageHistory = task.stageHistory?.find(h => Number(h.stageOrder) === Number(stageToReopen));
+        if (!stageHistory || stageHistory.status !== 'stage-completed') {
+          return { success: false, message: `Stage ${stageToReopen} is not in a completed state` };
+        }
+
+        // Only one reopened stage per workflow at a time
+        const sameWorkflowTasks = tasks.filter(t => t.userDependencyId === task.userDependencyId);
+        for (const workflowTask of sameWorkflowTasks) {
+          if (workflowTask.stageHistory?.some(h => h.status === 'reopened') && workflowTask.id !== task.id) {
+            return {
+              success: false,
+              message: `Cannot reopen stage ${stageToReopen}. Another stage in this workflow is already reopened.`
+            };
+          }
+        }
+
+        const returnState = {
+          stage: task.currentStage,
+          status: task.status,
+          categoryId: task.categoryId,
+          categoryPath: task.categoryPath,
+          assignedTo: task.assignedTo,
+          assignedToName: task.assignedToName,
+          checkerId: task.checkerId,
+          checkerName: task.checkerName,
+          teamLeaderId: task.teamLeaderId,
+          teamLeaderName: task.teamLeaderName
+        };
+
+        const updatedStageHistory = (task.stageHistory || []).map(stage => {
+          const stageOrderNum = Number(stage.stageOrder);
+          if (stageOrderNum === Number(stageToReopen) && stage.teamLeaderId && String(stage.teamLeaderId) === teamLeaderIdStr && stage.status === 'stage-completed') {
+            return {
+              ...stage,
+              status: 'reopened',
+              reopenedAt: now,
+              reopenedBy: teamLeaderId
+            };
+          }
+          return stage;
+        });
+
+        tasks[taskIndex] = {
+          ...task,
+          status: TASK_STATUS.TEAM_LEADER_REVIEW,
+          updatedAt: now,
+          updatedBy: teamLeaderId,
+          currentStage: stageToReopen,
+          categoryId: stageAssignment.categoryId,
+          categoryPath: stageAssignment.categoryName,
+          assignedTo: stageAssignment.userId,
+          assignedToName: stageAssignment.userName,
+          checkerId: stageAssignment.checkerId,
+          checkerName: stageAssignment.checkerName,
+          teamLeaderId: stageAssignment.teamLeaderId,
+          teamLeaderName: stageAssignment.teamLeaderName,
+          stageHistory: updatedStageHistory,
+          isReopened: true,
+          reopenedAt: now,
+          reopenedBy: teamLeaderId,
+          reopenReturnState: returnState,
+          logs: [
+            ...(task.logs || []),
+            {
+              action: 'task_reopened',
+              timestamp: now,
+              performedBy: teamLeaderId,
+              details: `Task reopened by team leader for stage ${stageToReopen}`
+            }
+          ]
+        };
+      } else {
+        const returnState = {
+          stage: task.currentStage,
+          status: task.status,
+          categoryId: task.categoryId,
+          categoryPath: task.categoryPath,
+          assignedTo: task.assignedTo,
+          assignedToName: task.assignedToName,
+          checkerId: task.checkerId,
+          checkerName: task.checkerName,
+          teamLeaderId: task.teamLeaderId,
+          teamLeaderName: task.teamLeaderName
+        };
+
+        tasks[taskIndex] = {
+          ...task,
+          status: TASK_STATUS.TEAM_LEADER_REVIEW,
+          updatedAt: now,
+          updatedBy: teamLeaderId,
+          isReopened: true,
+          reopenedAt: now,
+          reopenedBy: teamLeaderId,
+          reopenReturnState: returnState,
+          logs: [
+            ...(task.logs || []),
+            {
+              action: 'task_reopened',
+              timestamp: now,
+              performedBy: teamLeaderId,
+              details: 'Task reopened by team leader'
+            }
+          ]
+        };
+      }
+
+      saveTasks();
+
+      return {
+        success: true,
+        task: tasks[taskIndex],
+        message: 'Task reopened successfully'
+      };
+    } catch (error) {
+      console.error('Error reopening task:', error);
+      return { success: false, message: error.message };
     }
   },
 
@@ -2264,95 +2726,196 @@ const TaskService = {
       const now = new Date().toISOString();
       const task = tasks[taskIndex];
       
-      // Verify this task is awaiting team leader review
-      if (task.status !== TASK_STATUS.INITIALLY_APPROVED && task.status !== TASK_STATUS.TEAM_LEADER_REVIEW) {
-        return { 
-          success: false, 
-          message: 'Task is not in a state that requires team leader review' 
-        };
+      // Check if this is a workflow task with a team leader
+      // If yes, send to team leader for checklist review instead of marking as revision-required
+      const isWorkflowTask = !!(task.workflowId && task.userDependencyId);
+      
+      // Get team leader from task or from stage assignment
+      let taskTeamLeaderId = task.teamLeaderId;
+      let taskTeamLeaderName = task.teamLeaderName;
+      
+      if (isWorkflowTask && task.currentStage) {
+        const currentStageAssignment = UserDependencyService.getStageAssignment(
+          task.userDependencyId,
+          task.currentStage
+        );
+        if (currentStageAssignment && currentStageAssignment.teamLeaderId) {
+          taskTeamLeaderId = currentStageAssignment.teamLeaderId;
+          taskTeamLeaderName = currentStageAssignment.teamLeaderName;
+        }
       }
       
-      // Verify this user is the assigned team leader
-      if (task.teamLeaderId && String(task.teamLeaderId) !== String(teamLeaderId)) {
-        return { 
-          success: false, 
-          message: 'Only the assigned team leader can require corrections' 
-        };
-      }
-
-      // Determine who needs to correct based on correctionType
-      // Note: correctionType is in the corrections object
-      const correctionType = corrections.correctionType || corrections.correctedBy || 'both';
+      const hasTeamLeader = !!(taskTeamLeaderId && String(taskTeamLeaderId).trim() !== '');
       
-      // Get current stage assignment to determine who to assign corrections to
-      let assignedTo = task.assignedTo;
-      let assignedToName = task.assignedToName;
+      // Extract corrections data
+      const correctionType = corrections?.correctionType || 'doer';
+      const approvedChecklistItems = corrections?.corrections?.checklistItems || [];
       
-      if (task.workflowId && task.userDependencyId && task.currentStage) {
+      // For workflow tasks with team leader, determine who needs corrections
+      if (isWorkflowTask && hasTeamLeader) {
+        // Get current stage assignment to find doer and checker
         const currentStageAssignment = UserDependencyService.getStageAssignment(
           task.userDependencyId,
           task.currentStage
         );
         
-        if (correctionType === 'doer' || correctionType === 'both') {
-          // Push corrections to doer
-          if (currentStageAssignment) {
-            assignedTo = currentStageAssignment.userId;
-            assignedToName = currentStageAssignment.userName;
-          }
-        } else if (correctionType === 'checker') {
-          // Send corrections back to checker
-          if (currentStageAssignment) {
-            assignedTo = currentStageAssignment.checkerId;
-            assignedToName = currentStageAssignment.checkerName;
-          }
+        // Determine who should receive corrections based on correctionType
+        const isDoerCorrection = correctionType === 'doer' || correctionType === 'both';
+        const isCheckerCorrection = correctionType === 'checker' || correctionType === 'both';
+        
+        // Get the appropriate user to assign to
+        let assignedUserId = null;
+        let assignedUserName = null;
+        
+        if (isDoerCorrection && !isCheckerCorrection) {
+          // Only doer needs corrections - assign to doer
+          assignedUserId = currentStageAssignment?.userId || task.assignedTo;
+          assignedUserName = currentStageAssignment?.userName || task.assignedToName;
+          console.log('📋 Team leader requiring corrections - sending to DOER', {
+            taskId: task.id,
+            correctionType,
+            assignedTo: assignedUserId
+          });
+        } else if (isCheckerCorrection && !isDoerCorrection) {
+          // Only checker needs corrections - assign to checker
+          assignedUserId = currentStageAssignment?.checkerId || task.checkerId;
+          assignedUserName = currentStageAssignment?.checkerName || task.checkerName;
+          console.log('📋 Team leader requiring corrections - sending to CHECKER', {
+            taskId: task.id,
+            correctionType,
+            assignedTo: assignedUserId
+          });
+        } else {
+          // Both need corrections - default to checker first (they review doer's work)
+          assignedUserId = currentStageAssignment?.checkerId || task.checkerId;
+          assignedUserName = currentStageAssignment?.checkerName || task.checkerName;
+          console.log('📋 Team leader requiring corrections - sending to CHECKER (both need corrections)', {
+            taskId: task.id,
+            correctionType,
+            assignedTo: assignedUserId
+          });
         }
+        
+        tasks[taskIndex] = {
+          ...task,
+          status: TASK_STATUS.REVISION_REQUIRED,
+          updatedAt: now,
+          updatedBy: teamLeaderId,
+          assignedTo: assignedUserId, // Assign to doer or checker based on correctionType
+          assignedToName: assignedUserName,
+          teamLeaderId: taskTeamLeaderId,
+          teamLeaderName: taskTeamLeaderName,
+          correctionType: correctionType,
+          review: {
+            ...task.review,
+            reviewedAt: now,
+            reviewedBy: teamLeaderId,
+            approved: false,
+            adminFeedback: feedback,
+            requiresRevision: true,
+            teamLeaderCorrections: corrections, // Store team leader corrections
+            approvedChecklistItems: approvedChecklistItems
+          },
+          logs: [
+            ...(task.logs || []),
+            {
+              action: 'tl_required_correction',
+              timestamp: now,
+              performedBy: teamLeaderId,
+              details: `Team leader required corrections (${correctionType}): ${feedback}`
+            }
+          ]
+        };
+      } else {
+        // No team leader - mark as revision required (normal flow)
+        tasks[taskIndex] = {
+          ...task,
+          status: TASK_STATUS.REVISION_REQUIRED,
+          updatedAt: now,
+          updatedBy: teamLeaderId,
+          revisedCount: (task.revisedCount || 0) + 1,
+          review: {
+            ...task.review,
+            reviewedAt: now,
+            reviewedBy: teamLeaderId,
+            approved: false,
+            adminFeedback: feedback,
+            requiresRevision: true,
+            teamLeaderCorrections: corrections,
+            approvedChecklistItems: approvedChecklistItems
+          },
+          logs: [
+            ...(task.logs || []),
+            {
+              action: 'revision_required',
+              timestamp: now,
+              performedBy: teamLeaderId,
+              details: `Revision required: ${feedback}`
+            }
+          ]
+        };
+      }
+
+      // Calculate mistakes found in this review cycle
+      const checklist = ChecklistService.getChecklistByCategory(task.categoryId);
+      let currentMistakesCount = 0;
+      if (checklist && checklist.items && checklist.items.length > 0) {
+        const totalItems = checklist.items.length;
+        const approvedCount = approvedChecklistItems.length;
+        currentMistakesCount = totalItems - approvedCount;
       }
       
-      // Mark task as requiring correction
+      // Initialize cumulative mistakes tracking per stage if not exists
+      if (!task.stageCumulativeMistakes) {
+        task.stageCumulativeMistakes = {};
+      }
+      
+      // Get current stage (for workflow tasks) or use stage 0 for non-workflow
+      const currentStage = task.currentStage || 0;
+      const stageKey = `stage_${currentStage}`;
+      
+      // Accumulate mistakes for current stage
+      const previousMistakes = task.stageCumulativeMistakes[stageKey] || 0;
+      task.stageCumulativeMistakes[stageKey] = previousMistakes + currentMistakesCount;
+      
+      console.log('📊 Cumulative mistakes tracking (revision):', {
+        stage: currentStage,
+        stageKey: stageKey,
+        currentMistakesFound: currentMistakesCount,
+        previousCumulative: previousMistakes,
+        newCumulative: task.stageCumulativeMistakes[stageKey]
+      });
+      
+      // Update task with cumulative mistakes
       tasks[taskIndex] = {
-        ...task,
-        status: TASK_STATUS.REVISION_REQUIRED,
-        updatedAt: now,
-        updatedBy: teamLeaderId,
-        assignedTo: assignedTo, // Assign to doer or checker based on correctionType
-        assignedToName: assignedToName,
-        correctionType: correctionType, // Store who needs to make corrections
-        review: {
-          ...task.review,
-          teamLeaderFeedback: feedback,
-          teamLeaderCorrections: corrections,
-          teamLeaderReviewedAt: now,
-          teamLeaderReviewedBy: teamLeaderId,
-          requiresCorrection: true
-        },
-        logs: [
-          ...(task.logs || []),
-          {
-            action: 'team_leader_correction',
-            timestamp: now,
-            performedBy: teamLeaderId,
-            details: `Team leader requested corrections from: ${correctionType}`,
-            feedback: feedback
-          }
-        ]
+        ...tasks[taskIndex],
+        stageCumulativeMistakes: task.stageCumulativeMistakes
       };
-
+      
       saveTasks();
+      
+      // Note: Checker earnings will be calculated at stage completion using cumulative mistakes
+      // We accumulate mistakes here, but payment happens when stage is completed (via TL approval or final approval)
+      console.log('📊 Mistakes accumulated for stage:', {
+        stage: currentStage,
+        stageKey: stageKey,
+        currentMistakesFound: currentMistakesCount,
+        cumulativeTotal: task.stageCumulativeMistakes[stageKey],
+        note: 'Payment will be made at stage completion based on cumulative mistakes'
+      });
       
       return { 
         success: true, 
         task: tasks[taskIndex],
-        message: 'Corrections requested successfully'
+        message: 'Task marked as requiring revision' 
       };
     } catch (error) {
-      console.error('Error requesting corrections:', error);
-      return { 
-        success: false, 
-        message: error.message 
-      };
+      console.error('Error teamLeaderRequireCorrection:', error);
+      return { success: false, message: error.message };
     }
-  }
+  },
+
+  // ... [rest of the original file content remains unchanged]
 };
 
 export default TaskService;

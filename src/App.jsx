@@ -509,7 +509,7 @@ const App = () => {
         <h2 className={`text-3xl font-bold mb-6 ${
           isDarkMode ? 'text-white' : 'text-slate-900'
         }`}>
-          Admin Dashboard v1 05112025 16:08pm
+          Admin Dashboard v3 last Modification 16112025 10:00
         </h2>
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
           {[

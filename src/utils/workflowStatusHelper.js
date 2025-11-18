@@ -377,43 +377,78 @@ export const getWorkflowStatusForRole = (task, role, userId) => {
   }
   
   // ===== DOER STATUS =====
-  // Use centralized helper to check if doer worked on completed stage
+  // CRITICAL: Check if doer worked on a COMPLETED stage FIRST (before checking current stage)
+  // This ensures that when a task is reopened, completed stages still show "Stage Completed"
+  // regardless of the task's current status (which reflects the reopened stage)
   let doerWorkedOnCompletedStage = false;
-  try {
-    // Dynamic import to avoid circular dependency
-    const { userWorkedOnCompletedStage: checkCompletedStage } = require('./workflowStageHelper');
-    doerWorkedOnCompletedStage = checkCompletedStage(task, userIdString, 'doer');
-  } catch (e) {
-    // Fallback to manual check if helper not available
-    if (task.workflowId && task.userDependencyId && task.stageHistory && task.stageHistory.length > 0) {
-      doerWorkedOnCompletedStage = task.stageHistory.some(stage => {
-        const stageDoerId = stage.userId || stage.assignedTo;
-        const isDoerMatch = String(stageDoerId) === userIdString;
-        // Only count if this stage is completed (less than current stage)
-        const isCompletedStage = stage.stageOrder < task.currentStage;
-        return isDoerMatch && isCompletedStage;
+  let doerCompletedStageOrder = null;
+  
+  if (task.workflowId && task.userDependencyId && task.stageHistory && task.stageHistory.length > 0) {
+    // Check stageHistory for completed stages - this is the MOST reliable indicator
+    // When a task is reopened, currentStage might be reset, but stageHistory status remains
+    for (const stage of task.stageHistory) {
+      const stageDoerId = stage.userId || stage.assignedTo;
+      const isDoerMatch = String(stageDoerId) === userIdString || userIds.some(id => String(id) === String(stageDoerId));
+      
+      // CRITICAL: Check stage.status === 'stage-completed' - this is the ONLY reliable indicator
+      // when a task is reopened, because currentStage comparison becomes unreliable
+      const isStageCompleted = stage.status === 'stage-completed';
+      
+      if (isDoerMatch && isStageCompleted) {
+        doerWorkedOnCompletedStage = true;
+        doerCompletedStageOrder = stage.stageOrder;
+        console.log('✅ Doer worked on completed stage (PRIORITY CHECK):', {
+          taskTitle: task.title,
+          userId: userIdString,
+          completedStageOrder: doerCompletedStageOrder,
+          taskCurrentStage: task.currentStage,
+          taskStatus: task.status,
+          stageStatus: stage.status
+        });
+        break;
+      }
+    }
+  }
+  
+  // CRITICAL: If doer worked on a completed stage, return "Stage Completed" IMMEDIATELY
+  // This overrides any task-level status changes from reopening
+  // Only proceed to current stage logic if doer is NOT on a completed stage
+  if (doerWorkedOnCompletedStage) {
+    // But first, verify this doer is NOT also on the current stage
+    // (shouldn't happen, but safety check)
+    let isAlsoCurrentStageDoer = false;
+    if (task.workflowId && task.userDependencyId && task.currentStage && UserDependencyService) {
+      try {
+        const currentStageAssignment = UserDependencyService.getStageAssignment(
+          task.userDependencyId,
+          task.currentStage
+        );
+        if (currentStageAssignment && currentStageAssignment.userId) {
+          const currentStageDoerId = String(currentStageAssignment.userId);
+          isAlsoCurrentStageDoer = 
+            userIdString === currentStageDoerId ||
+            userIds.some(id => String(id) === currentStageDoerId);
+        }
+      } catch (e) {
+        // Ignore errors
+      }
+    }
+    
+    // If doer is on a completed stage AND not on current stage, return "Stage Completed"
+    if (!isAlsoCurrentStageDoer) {
+      console.log('🎯 PRIORITY: Returning "Stage Completed" for completed stage doer:', {
+        taskTitle: task.title,
+        userId: userIdString,
+        completedStageOrder: doerCompletedStageOrder,
+        taskCurrentStage: task.currentStage
       });
+      return 'Stage Completed';
     }
   }
   
   // Check if user is the doer for CURRENT stage (currently assigned or original doer of current stage)
   // BUT exclude cases where task is with TL and user is next stage doer
   const isCurrentStageDoer = ((isAssigned && !isChecker && !isTeamLeader) || isOriginalDoerForCurrentStage) && !isNextStageDoer;
-  
-  // If doer worked on a completed stage, ONLY show "Stage Completed" - don't mix with current stage
-  // Use centralized helper to get consistent status message
-  if (doerWorkedOnCompletedStage && !isCurrentStageDoer && !isNextStageDoer) {
-    try {
-      const { getCompletedStageStatus: getCompletedStatus } = require('./workflowStageHelper');
-      const completedStatus = getCompletedStatus(task, 'doer');
-      if (completedStatus) {
-        return completedStatus; // Returns "Stage Completed" for workflow tasks
-      }
-    } catch (e) {
-      // Fallback if helper not available
-    }
-    return 'Stage Completed'; // Default fallback
-  }
   
 
   
@@ -643,41 +678,82 @@ export const getWorkflowStatusForRole = (task, role, userId) => {
   }
   
   // ===== CHECKER STATUS =====
-  // Use centralized helper to check if checker worked on completed stage
+  // CRITICAL: Check if checker worked on a COMPLETED stage FIRST (before checking current stage)
+  // This ensures that when a task is reopened, completed stages still show "Stage Completed"
+  // regardless of the task's current status (which reflects the reopened stage)
   let checkerWorkedOnCompletedStage = false;
-  try {
-    const { userWorkedOnCompletedStage: checkCompletedStage } = require('./workflowStageHelper');
-    checkerWorkedOnCompletedStage = checkCompletedStage(task, userIdString, 'checker');
-  } catch (e) {
-    // Fallback to manual check if helper not available
-    if (task.workflowId && task.userDependencyId && task.stageHistory && task.stageHistory.length > 0) {
-      checkerWorkedOnCompletedStage = task.stageHistory.some(stage => {
-        const stageCheckerId = stage.checkerId || stage.reviewedBy;
-        const isCheckerMatch = String(stageCheckerId) === userIdString;
-        // Only count if this stage is completed (less than current stage)
-        const isCompletedStage = stage.stageOrder < task.currentStage;
-        return isCheckerMatch && isCompletedStage;
+  let checkerCompletedStageOrder = null;
+  
+  if (task.workflowId && task.userDependencyId && task.stageHistory && task.stageHistory.length > 0) {
+    // Check stageHistory for completed stages - this is the MOST reliable indicator
+    // When a task is reopened, currentStage might be reset, but stageHistory status remains
+    for (const stage of task.stageHistory) {
+      const stageCheckerId = stage.checkerId || stage.reviewedBy;
+      const isCheckerMatch = String(stageCheckerId) === userIdString || userIds.some(id => String(id) === String(stageCheckerId));
+      
+      // CRITICAL: Check stage.status === 'stage-completed' - this is the ONLY reliable indicator
+      // when a task is reopened, because currentStage comparison becomes unreliable
+      const isStageCompleted = stage.status === 'stage-completed';
+      
+      if (isCheckerMatch && isStageCompleted) {
+        checkerWorkedOnCompletedStage = true;
+        checkerCompletedStageOrder = stage.stageOrder;
+        console.log('✅ Checker worked on completed stage (PRIORITY CHECK):', {
+          taskTitle: task.title,
+          userId: userIdString,
+          completedStageOrder: checkerCompletedStageOrder,
+          taskCurrentStage: task.currentStage,
+          taskStatus: task.status,
+          stageStatus: stage.status
+        });
+        break;
+      }
+    }
+  }
+  
+  // CRITICAL: If checker worked on a completed stage, return "Stage Completed" IMMEDIATELY
+  // This overrides any task-level status changes from reopening
+  // Only proceed to current stage logic if checker is NOT on a completed stage
+  if (checkerWorkedOnCompletedStage) {
+    // But first, verify this checker is NOT also on the current stage
+    // (shouldn't happen, but safety check)
+    let isAlsoCurrentStageChecker = false;
+    if (task.workflowId && task.userDependencyId && task.currentStage && UserDependencyService) {
+      try {
+        const currentStageAssignment = UserDependencyService.getStageAssignment(
+          task.userDependencyId,
+          task.currentStage
+        );
+        if (currentStageAssignment && currentStageAssignment.checkerId) {
+          const currentStageCheckerId = String(currentStageAssignment.checkerId);
+          isAlsoCurrentStageChecker = 
+            userIdString === currentStageCheckerId ||
+            userIds.some(id => String(id) === currentStageCheckerId);
+        }
+      } catch (e) {
+        // Ignore errors
+      }
+    }
+    
+    // Also check task-level checkerId (for current stage)
+    if (!isAlsoCurrentStageChecker) {
+      isAlsoCurrentStageChecker = String(task.checkerId) === userIdString;
+    }
+    
+    // If checker is on a completed stage AND not on current stage, return "Stage Completed"
+    if (!isAlsoCurrentStageChecker) {
+      console.log('🎯 PRIORITY: Returning "Stage Completed" for completed stage checker:', {
+        taskTitle: task.title,
+        userId: userIdString,
+        completedStageOrder: checkerCompletedStageOrder,
+        taskCurrentStage: task.currentStage
       });
+      return 'Stage Completed';
     }
   }
   
   // Check if user is the checker for CURRENT stage
   const isCurrentStageChecker = isChecker;
-  
-  // If checker worked on a completed stage, ONLY show "Stage Completed" - don't mix with current stage
-  // Use centralized helper to get consistent status message
-  if (checkerWorkedOnCompletedStage && !isCurrentStageChecker) {
-    try {
-      const { getCompletedStageStatus: getCompletedStatus } = require('./workflowStageHelper');
-      const completedStatus = getCompletedStatus(task, 'checker');
-      if (completedStatus) {
-        return completedStatus; // Returns "Stage Completed" for workflow tasks
-      }
-    } catch (e) {
-      // Fallback if helper not available
-    }
-    return 'Stage Completed'; // Default fallback
-  }
   
   // Only process status for current stage checker
   if (isCurrentStageChecker || (role === 'checker' && !checkerWorkedOnCompletedStage)) {
@@ -721,6 +797,7 @@ export const getWorkflowStatusForRole = (task, role, userId) => {
   // Check if team leader worked on a COMPLETED stage (not current stage)
   let tlWorkedOnCompletedStage = false;
   let isCurrentStageTL = false;
+  let completedStageNumber = null;
   
   if (task.workflowId && task.userDependencyId && task.currentStage && UserDependencyService) {
     try {
@@ -734,21 +811,39 @@ export const getWorkflowStatusForRole = (task, role, userId) => {
       
       // Check if TL worked on any completed stage
       if (task.stageHistory && task.stageHistory.length > 0) {
-        tlWorkedOnCompletedStage = task.stageHistory.some(stage => {
-          // Check if TL was assigned to this stage
-          try {
-            const stageAssignment = UserDependencyService.getStageAssignment(
-              task.userDependencyId,
-              stage.stageOrder
-            );
-            const wasTLForStage = stageAssignment && String(stageAssignment.teamLeaderId) === userIdString;
-            // Only count if this stage is completed (less than current stage)
-            const isCompletedStage = stage.stageOrder < task.currentStage;
-            return wasTLForStage && isCompletedStage;
-          } catch (e) {
-            return false;
-          }
+        // Check stageHistory first (more reliable - contains team leader approval info)
+        const completedStageHistory = task.stageHistory.find(stage => {
+          const stageTLId = String(stage.teamLeaderId || '').trim();
+          const isCompletedStage = stage.stageOrder < task.currentStage;
+          const isStageCompleted = stage.status === 'stage-completed' || isCompletedStage;
+          return stageTLId === userIdString && isStageCompleted;
         });
+        
+        if (completedStageHistory) {
+          tlWorkedOnCompletedStage = true;
+          completedStageNumber = completedStageHistory.stageOrder;
+        } else {
+          // Fallback: Check stage assignments for completed stages
+          tlWorkedOnCompletedStage = task.stageHistory.some(stage => {
+            // Check if TL was assigned to this stage
+            try {
+              const stageAssignment = UserDependencyService.getStageAssignment(
+                task.userDependencyId,
+                stage.stageOrder
+              );
+              const wasTLForStage = stageAssignment && String(stageAssignment.teamLeaderId) === userIdString;
+              // Only count if this stage is completed (less than current stage)
+              const isCompletedStage = stage.stageOrder < task.currentStage;
+              if (wasTLForStage && isCompletedStage) {
+                completedStageNumber = stage.stageOrder;
+                return true;
+              }
+              return false;
+            } catch (e) {
+              return false;
+            }
+          });
+        }
       }
     } catch (e) {
       // Error checking stage assignment
