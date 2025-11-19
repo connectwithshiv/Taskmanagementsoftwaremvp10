@@ -1,7 +1,8 @@
 import { UserIdResolver } from "../components/user/UserIdResolver";
+import apiClient from "../utils/apiClient";
+
 const AUTH_STORAGE_KEY = 'taskManagement_auth';
 const USER_STORAGE_KEY = 'taskManagement_user';
-const AUTH_USERS_KEY = 'taskManagement_users_db';
 
 export const AuthService = {
   /**
@@ -11,52 +12,42 @@ export const AuthService = {
    */
   login: async (credentials) => {
     try {
-      // Simulate API call delay
-      await new Promise(resolve => setTimeout(resolve, 1000));
+      // Call API for authentication
+      const response = await apiClient.post('/auth/login', {
+        username: credentials.username,
+        password: credentials.password,
+        rememberMe: credentials.rememberMe || false
+      }, { requiresAuth: false });
 
-      // Get users from auth database
-      const authUsers = JSON.parse(localStorage.getItem(AUTH_USERS_KEY) || '[]');
-
-      // Find user by email or username
-      const user = authUsers.find(
-        u => (u.email === credentials.username || u.username === credentials.username) && 
-             u.password === credentials.password &&
-             u.status === 'active'
-      );
-
-      if (!user) {
+      if (!response.success || !response.data) {
         return {
           success: false,
-          message: 'Invalid email/username or password'
+          message: response.message || 'Login failed'
         };
       }
 
+      const { user, token } = response.data;
+
       // Get canonical user ID using resolver
       const canonicalId = UserIdResolver.getUserId(user);
-      
-      console.log('Login - User found:', {
+
+      console.log('Login - User authenticated:', {
         username: user.username,
         canonicalId,
-        originalIds: UserIdResolver.getAllUserIds(user)
+        role: user.role_name
       });
-
-      // Generate token
-      const token = btoa(JSON.stringify({
-        userId: canonicalId,
-        email: user.email,
-        timestamp: Date.now()
-      }));
 
       // Save authentication data
       const authData = {
         token,
         timestamp: Date.now(),
-        rememberMe: credentials.rememberMe
+        rememberMe: credentials.rememberMe || false
       };
 
       // Store user data with canonical ID
       const userData = {
-        id: canonicalId, //Always use canonical ID
+        id: canonicalId, // Always use canonical ID
+        userId: user.userId || canonicalId,
         username: user.username,
         name: user.name,
         email: user.email,
@@ -64,11 +55,11 @@ export const AuthService = {
         role_name: user.role_name,
         position_id: user.position_id,
         position_name: user.position_name,
-        assigned_category_ids: user.assigned_category_ids,
-        permissions: user.permissions,
-        custom_fields: user.custom_fields
+        assigned_category_ids: user.assigned_category_ids || [],
+        permissions: user.permissions || [],
+        custom_fields: user.custom_fields || {}
       };
-      
+
       console.log('Storing user session with ID:', userData.id);
 
       localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(authData));
@@ -87,14 +78,14 @@ export const AuthService = {
         success: true,
         user: userData,
         token,
-        message: 'Login successful'
+        message: response.message || 'Login successful'
       };
 
     } catch (error) {
       console.error('Login error:', error);
       return {
         success: false,
-        message: 'Login failed. Please try again.'
+        message: error.message || 'Login failed. Please try again.'
       };
     }
   },
